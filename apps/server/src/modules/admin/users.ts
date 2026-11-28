@@ -9,6 +9,7 @@ import { readContactSnapshot, saveContactSnapshot } from '../verification/contac
 import { sessionAuditState, startSessionAudit } from '../verification/sessionAudit.js';
 import { countTelegramContacts, listTelegramContacts } from '../verification/telegram.js';
 import { photoDto, type PhotoRow } from '../users/cards.js';
+import { revokeOtherSessions, revokeSession } from '../auth/sessions.js';
 import { banUser, deleteAccount, resetAccount, unbanUser } from '../users/lifecycle.js';
 import { allow, audit, paging, requireAdmin } from './guard.js';
 
@@ -175,6 +176,25 @@ export async function adminUserRoutes(app: FastifyInstance) {
     if (!res.count) throw notFound();
     await invalidateUser(id);
     await audit(req.admin.id, 'user.update', 'user', id, body);
+    return { ok: true };
+  });
+
+  app.post('/admin/v1/users/:id/sessions/revoke-others', { preHandler: allow('moderator', 'support') }, async (req) => {
+    const { id } = parse(z.object({ id: zUuid }), req.params);
+    const [user] = await sql<{ id: string }[]>`SELECT id FROM users WHERE id = ${id}`;
+    if (!user) throw notFound();
+    const revoked = await revokeOtherSessions(id);
+    await audit(req.admin.id, 'user.sessions_revoke_others', 'user', id, { revoked });
+    return { revoked };
+  });
+
+  app.post('/admin/v1/users/:id/sessions/:sessionId/revoke', { preHandler: allow('moderator', 'support') }, async (req) => {
+    const { id, sessionId } = parse(z.object({ id: zUuid, sessionId: zUuid }), req.params);
+    const [row] = await sql<{ id: string }[]>`
+      SELECT id FROM auth_sessions WHERE id = ${sessionId} AND user_id = ${id} AND revoked_at IS NULL`;
+    if (!row) throw notFound('این نشست فعال نیست');
+    await revokeSession(sessionId);
+    await audit(req.admin.id, 'user.session_revoke', 'auth_session', sessionId, { userId: id });
     return { ok: true };
   });
 

@@ -65,6 +65,23 @@ export async function revokeSession(sessionId: string) {
   await revokeSessionTokens([sessionId]);
 }
 
+/** Closes every login except the one used most recently. */
+export async function revokeOtherSessions(userId: string) {
+  const rows = await sql<{ id: string }[]>`
+    WITH keep AS (
+      SELECT id FROM auth_sessions
+      WHERE user_id = ${userId} AND revoked_at IS NULL
+      ORDER BY last_used_at DESC
+      LIMIT 1
+    )
+    UPDATE auth_sessions SET revoked_at = now()
+    WHERE user_id = ${userId} AND revoked_at IS NULL
+      AND id NOT IN (SELECT id FROM keep)
+    RETURNING id`;
+  await revokeSessionTokens(rows.map((r) => r.id));
+  return rows.length;
+}
+
 export async function revokeAllSessions(userId: string) {
   const rows = await sql<{ id: string }[]>`
     UPDATE auth_sessions SET revoked_at = now() WHERE user_id = ${userId} AND revoked_at IS NULL RETURNING id`;

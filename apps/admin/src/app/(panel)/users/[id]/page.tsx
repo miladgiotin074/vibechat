@@ -1,6 +1,6 @@
 'use client';
 
-import { ArrowRight, Ban, Download, EyeOff, KeyRound, RotateCcw, Search, ShieldCheck, Trash2, Undo2 } from 'lucide-react';
+import { ArrowRight, Ban, Download, EyeOff, KeyRound, LogOut, RotateCcw, Search, ShieldCheck, Trash2, Undo2 } from 'lucide-react';
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
 import { useState } from 'react';
@@ -410,21 +410,60 @@ export default function UserDetailPage() {
             ) : null}
           </Card>
 
-          <Card title="نشست‌های مینی‌اپ" padded={false}>
+          <Card
+            title="نشست‌های مینی‌اپ"
+            padded={false}
+            action={
+              u.sessions.filter((s) => !s.revoked_at).length > 1 ? (
+                <Button
+                  size="sm"
+                  variant="danger"
+                  loading={busy === 'revoke-others'}
+                  onClick={() =>
+                    confirm('به همهٔ نشست‌ها به‌جز آخرین نشست فعال پایان داده شود؟') &&
+                    act('revoke-others', async () => {
+                      const res = await api.post<{ revoked: number }>(`admin/v1/users/${id}/sessions/revoke-others`);
+                      setNotice(res.revoked ? `${fmtNum(res.revoked)} نشست دیگر بسته شد. آخرین نشست فعال ماند.` : 'نشست دیگری برای بستن نبود.');
+                    })
+                  }
+                >
+                  <LogOut className="size-4" /> پایان سایر نشست‌ها
+                </Button>
+              ) : undefined
+            }
+          >
             <div className="divide-y divide-line/60 text-sm">
-              {u.sessions.map((s) => (
-                <div key={s.id} className="px-5 py-3">
-                  <div className="flex justify-between">
-                    <span>{s.device_model ?? 'دستگاه نامشخص'}</span>
-                    {s.revoked_at ? <Badge>پایان‌یافته</Badge> : <Badge tone="ok">فعال</Badge>}
+              {u.sessions.map((s, index) => {
+                const current = !s.revoked_at && !u.sessions.slice(0, index).some((older) => !older.revoked_at);
+                return (
+                  <div key={s.id} className="px-5 py-3">
+                    <div className="flex items-center justify-between gap-3">
+                      <span>{s.device_model || s.platform || 'دستگاه نامشخص'}</span>
+                      <div className="flex items-center gap-2">
+                        {s.revoked_at ? <Badge>پایان‌یافته</Badge> : current ? <Badge tone="ok">فعلی</Badge> : <Badge tone="info">فعال</Badge>}
+                        {!s.revoked_at && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            loading={busy === `revoke:${s.id}`}
+                            onClick={() =>
+                              confirm(current ? 'به نشست فعلی این کاربر پایان داده شود؟' : 'به این نشست پایان داده شود؟') &&
+                              act(`revoke:${s.id}`, () => api.post(`admin/v1/users/${id}/sessions/${s.id}/revoke`))
+                            }
+                          >
+                            پایان
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="mt-0.5 text-xs text-faint">
+                      {s.app_version && `نسخه ${s.app_version}، `}
+                      {s.ip && <span dir="ltr">{s.ip}، </span>}
+                      {fmtAgo(s.last_used_at)}
+                    </div>
                   </div>
-                  <div className="mt-0.5 text-xs text-faint">
-                    {s.app_version && `نسخه ${s.app_version}، `}
-                    {s.ip && <span dir="ltr">{s.ip}، </span>}
-                    {fmtAgo(s.last_used_at)}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
               {!u.sessions.length && <div className="px-5 py-4 text-muted">نشستی ندارد</div>}
             </div>
           </Card>
