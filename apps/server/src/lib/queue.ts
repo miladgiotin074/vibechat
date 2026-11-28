@@ -11,7 +11,7 @@ export const WALL_QUEUE_NAME = 'wall';
 /** MTProto group invites. Separate so a long run cannot block cleanup, AI replies, or broadcasts. */
 export const INVITE_QUEUE_NAME = 'tg-invite';
 
-export type InviteJob = { runId: string };
+export type InviteJob = { runId?: string; broadcastId?: string };
 
 export type WallJob = { name: 'wall-publish'; postId: string } | { name: 'wall-sync'; postId: string };
 
@@ -124,6 +124,20 @@ export async function enqueueGroupInvites(runIds: string[], delayMs = 0) {
 
 export async function enqueueGroupInvite(runId: string, delayMs = 0) {
   await enqueueGroupInvites([runId], delayMs);
+}
+
+export async function enqueueMutualBroadcast(broadcastId: string, delayMs = 0) {
+  await getInviteQueue().add(
+    'broadcast',
+    { broadcastId } satisfies InviteJob,
+    {
+      jobId: `tg-bc-${broadcastId}-${Date.now()}`,
+      delay: delayMs,
+      attempts: 1,
+      removeOnComplete: 300,
+      removeOnFail: 300,
+    },
+  );
 }
 
 export async function enqueue(job: JobData, delayMs = 0, jobId?: string) {

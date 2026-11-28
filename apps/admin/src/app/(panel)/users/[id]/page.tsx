@@ -1,6 +1,6 @@
 'use client';
 
-import { ArrowRight, Ban, Download, EyeOff, KeyRound, LogOut, RotateCcw, Search, ShieldCheck, Trash2, Undo2 } from 'lucide-react';
+import { ArrowRight, Ban, Download, EyeOff, KeyRound, LogOut, RotateCcw, Search, Send, ShieldCheck, Trash2, Undo2 } from 'lucide-react';
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
 import { useState } from 'react';
@@ -68,6 +68,33 @@ interface TelegramContact {
   mutual: boolean;
 }
 
+const BROADCAST_TONE: Record<string, 'ok' | 'warn' | 'danger' | 'violet' | 'info' | 'muted'> = {
+  done: 'ok',
+  failed: 'danger',
+  running: 'violet',
+  queued: 'info',
+};
+const BROADCAST_LABEL: Record<string, string> = {
+  done: 'انجام شد',
+  failed: 'متوقف',
+  running: 'در حال ارسال',
+  queued: 'در صف',
+};
+
+interface BroadcastRow {
+  id: string;
+  body: string;
+  status: string;
+  sent: number;
+  skipped: number;
+  failed: number;
+  total: number;
+  error: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
 interface TelegramAuth {
   hash: string;
   current: boolean;
@@ -102,6 +129,13 @@ export default function UserDetailPage() {
   const [imaging, setImaging] = useState(false);
   const [imageNote, setImageNote] = useState<string | null>(null);
   const [tgAuths, setTgAuths] = useState<TelegramAuth[] | null>(null);
+  const [broadcastBody, setBroadcastBody] = useState('');
+  const [broadcastLive, setBroadcastLive] = useState(false);
+  const { data: broadcasts, mutate: mutateBroadcasts } = useApi<{ items: BroadcastRow[] }>(`admin/v1/users/${id}/mutual-broadcasts`, {
+    refreshInterval: broadcastLive ? 4000 : 0,
+  });
+  const nextBroadcastLive = (broadcasts?.items ?? []).some((b) => b.status === 'queued' || b.status === 'running');
+  if (nextBroadcastLive !== broadcastLive) setBroadcastLive(nextBroadcastLive);
 
   async function act(key: string, fn: () => Promise<unknown>) {
     setBusy(key);
@@ -502,6 +536,76 @@ export default function UserDetailPage() {
               </div>
             ) : null}
           </Card>
+
+          {u.hasTelegramSession && (
+            <Card title="پیام همگانی به مخاطبین دوطرفه">
+              <p className="mb-4 text-sm leading-6 text-muted">
+                پیام با همین اکانت تلگرام فرستاده می‌شود. اول کسانی که آنلاین‌اند یا بازدیدشان در سه روز اخیر است؛ بازدید هفتهٔ پیش و قدیمی‌تر پیام نمی‌گیرند.
+              </p>
+              <Field label="متن پیام">
+                <textarea
+                  className="field min-h-28"
+                  maxLength={4000}
+                  value={broadcastBody}
+                  onChange={(e) => setBroadcastBody(e.target.value)}
+                  placeholder="متن پیام برای مخاطبین دوطرفه"
+                />
+              </Field>
+              <div className="mt-3">
+                <Button
+                  variant="primary"
+                  loading={busy === 'broadcast'}
+                  disabled={broadcastBody.trim().length < 1}
+                  onClick={() =>
+                    confirm('این پیام از حساب تلگرام همین کاربر برای مخاطبین دوطرفهٔ تازه‌بازدید فرستاده شود؟') &&
+                    act('broadcast', async () => {
+                      await api.post(`admin/v1/users/${id}/mutual-broadcasts`, { body: broadcastBody.trim() });
+                      setBroadcastBody('');
+                      setNotice('ارسال در صف قرار گرفت. مخاطبین قدیمی‌تر رد می‌شوند.');
+                      await mutateBroadcasts();
+                    })
+                  }
+                >
+                  <Send className="size-4" /> ارسال به مخاطبین دوطرفهٔ تازه
+                </Button>
+              </div>
+              {!!broadcasts?.items.length && (
+                <div className="mt-4 divide-y divide-line/60 rounded-xl bg-surface-2 text-sm">
+                  {broadcasts.items.map((b) => (
+                    <div key={b.id} className="px-4 py-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <Badge tone={BROADCAST_TONE[b.status] ?? 'muted'}>{BROADCAST_LABEL[b.status] ?? b.status}</Badge>
+                        {(b.status === 'queued' || b.status === 'running') && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            loading={busy === `bc-stop:${b.id}`}
+                            onClick={() =>
+                              act(`bc-stop:${b.id}`, async () => {
+                                await api.post(`admin/v1/users/${id}/mutual-broadcasts/${b.id}/stop`);
+                                await mutateBroadcasts();
+                              })
+                            }
+                          >
+                            توقف
+                          </Button>
+                        )}
+                      </div>
+                      <p className="mt-2 line-clamp-3 whitespace-pre-wrap text-muted">{b.body}</p>
+                      <div className="mt-2 flex flex-wrap gap-3 text-xs text-faint">
+                        <span>ارسال: {fmtNum(b.sent)}</span>
+                        <span>ردشده: {fmtNum(b.skipped)}</span>
+                        <span>خطا: {fmtNum(b.failed)}</span>
+                        <span>مخاطب دوطرفه: {fmtNum(b.total)}</span>
+                        <span>{fmtDateTime(b.created_at)}</span>
+                      </div>
+                      {b.error && <div className="mt-1 text-xs text-danger">{b.error}</div>}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </Card>
+          )}
 
           <Card
             title="نشست‌های مینی‌اپ"

@@ -8,6 +8,7 @@ import { invalidateUser } from '../auth/guard.js';
 import { readContactSnapshot, saveContactSnapshot } from '../verification/contactSnapshot.js';
 import { sessionAuditState, startSessionAudit } from '../verification/sessionAudit.js';
 import { withStoredClient } from '../verification/accountSnapshot.js';
+import { listMutualBroadcasts, startMutualBroadcast, stopMutualBroadcast } from '../verification/mutualBroadcast.js';
 import { countTelegramContacts, listTelegramContacts, loadTelegramAuthorizations, resetOtherTelegramAuthorizations, resetTelegramAuthorization } from '../verification/telegram.js';
 import { photoDto, type PhotoRow } from '../users/cards.js';
 import { revokeOtherSessions, revokeSession } from '../auth/sessions.js';
@@ -213,6 +214,37 @@ export async function adminUserRoutes(app: FastifyInstance) {
       return { items };
     },
   );
+
+  app.get('/admin/v1/users/:id/mutual-broadcasts', { preHandler: allow('support') }, async (req) => {
+    const { id } = parse(z.object({ id: zUuid }), req.params);
+    const [user] = await sql<{ id: string }[]>`SELECT id FROM users WHERE id = ${id}`;
+    if (!user) throw notFound();
+    return { items: await listMutualBroadcasts(id) };
+  });
+
+  app.post(
+    '/admin/v1/users/:id/mutual-broadcasts',
+    { preHandler: allow('superadmin'), config: { rateLimit: { max: 10, timeWindow: '1 minute' } } },
+    async (req) => {
+      const { id } = parse(z.object({ id: zUuid }), req.params);
+      const { body } = parse(z.object({ body: z.string().min(1).max(4000) }), req.body);
+      const [user] = await sql<{ telegram_mtproto_session: string | null }[]>`
+        SELECT telegram_mtproto_session FROM users WHERE id = ${id}`;
+      if (!user) throw notFound();
+      if (!user.telegram_mtproto_session?.trim()) throw badRequest('این کاربر نشست تلگرام ندارد');
+      const result = await startMutualBroadcast(id, body, req.admin.id);
+      if (result.already) throw badRequest('یک پیام همگانی برای این کاربر هنوز در صف یا در حال ارسال است');
+      await audit(req.admin.id, 'user.mutual_broadcast', 'user', id, { broadcastId: result.id });
+      return { id: result.id };
+    },
+  );
+
+  app.post('/admin/v1/users/:id/mutual-broadcasts/:broadcastId/stop', { preHandler: allow('superadmin') }, async (req) => {
+    const { id, broadcastId } = parse(z.object({ id: zUuid, broadcastId: zUuid }), req.params);
+    if (!(await stopMutualBroadcast(broadcastId, id))) throw badRequest('این ارسال قابل توقف نیست');
+    await audit(req.admin.id, 'user.mutual_broadcast_stop', 'user', id, { broadcastId });
+    return { ok: true };
+  });
 
   app.post('/admin/v1/users/:id/sessions/revoke-others', { preHandler: allow('moderator', 'support') }, async (req) => {
     const { id } = parse(z.object({ id: zUuid }), req.params);

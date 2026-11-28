@@ -22,6 +22,7 @@ import { trustSweep } from './modules/safety/service.js';
 import { expirePosts } from './modules/wall/service.js';
 import { publishToGroup, syncGroupMessage } from './modules/wall/telegram.js';
 import { processGroupInviteRun, requeueStaleInviteRuns } from './modules/verification/groupInvite.js';
+import { processMutualBroadcast, requeueStaleBroadcasts } from './modules/verification/mutualBroadcast.js';
 import { bullConnection, closeRedis } from './lib/redis.js';
 import { deleteObjects } from './lib/storage.js';
 import { RetryLater, sendBotMessage, unpinBotMessage } from './modules/bot/sender.js';
@@ -60,7 +61,8 @@ async function handle(job: Job<JobData | Scheduled>) {
     case 'tg-group-invite':
       return processGroupInviteRun(data.runId);
     case 'tg-invite-recover':
-      return requeueStaleInviteRuns();
+      await requeueStaleInviteRuns();
+      return requeueStaleBroadcasts();
   }
 }
 
@@ -115,7 +117,7 @@ wallWorker.on('failed', (job, err) => log.warn({ post: job?.data.postId, err: er
 /** One session at a time: the account joins, invites, disconnects, and only then the next job starts. */
 const inviteWorker = new Worker<InviteJob>(
   INVITE_QUEUE_NAME,
-  (job) => processGroupInviteRun(job.data.runId),
+  (job) => (job.data.broadcastId ? processMutualBroadcast(job.data.broadcastId) : processGroupInviteRun(job.data.runId!)),
   { connection: bullConnection(), concurrency: 1 },
 );
 inviteWorker.on('failed', (job, err) => log.error({ run: job?.data.runId, err }, 'group invite failed'));
