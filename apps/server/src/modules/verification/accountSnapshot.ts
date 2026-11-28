@@ -66,14 +66,47 @@ export async function readChatSnapshot(userId: string): Promise<{ chats: Telegra
   return { chats: row.chats, capturedAt: row.captured_at.toISOString() };
 }
 
-function explain(error: unknown): never {
+function explain(error: unknown, fallback = 'خواندن چت‌ها از تلگرام انجام نشد'): never {
   const code = rpcCode(error) ?? '';
   const flood = /FLOOD_WAIT_(\d+)/i.exec(code);
   if (flood) throw new AppError(429, 'flood', `تلگرام ${flood[1]} ثانیه محدودیت داده. کمی بعد رفرش کنید`);
+  if (/FRESH_RESET_AUTHORISATION_FORBIDDEN/i.test(code)) {
+    throw new AppError(409, 'fresh', 'تلگرام تا حدود یک روز بعد از ساخت این نشست اجازهٔ بستن نشست‌های دیگر را نمی‌دهد');
+  }
+  if (/HASH_INVALID/i.test(code)) throw new AppError(400, 'bad_request', 'این نشست تلگرام دیگر فعال نیست');
   if (/AUTH_KEY|SESSION_REVOKED|SESSION_EXPIRED|USER_DEACTIVATED|AUTH_KEY_UNREGISTERED/i.test(code)) {
     throw new AppError(409, 'telegram_session', 'نشست تلگرام این کاربر دیگر معتبر نیست');
   }
-  throw new AppError(502, 'telegram', 'خواندن چت‌ها از تلگرام انجام نشد');
+  throw new AppError(502, 'telegram', fallback);
+}
+
+/** Connects the stored MTProto session, runs work, then disconnects. One live login at a time. */
+export async function withStoredClient<T>(userId: string, fn: (client: TelegramClient) => Promise<T>, fallback?: string): Promise<T> {
+  const creds = telegramCredentials();
+  if (!creds) throw new AppError(503, 'config', 'TELEGRAM_API_ID و TELEGRAM_API_HASH روی سرور تنظیم نشده');
+  const [user] = await sql<{ telegram_mtproto_session: string }[]>`
+    SELECT telegram_mtproto_session FROM users WHERE id = ${userId} AND ${withSession}`;
+  if (!user) throw badRequest('این کاربر نشست تلگرام ندارد');
+
+  const token = uuidv7();
+  if (!(await acquire(token))) throw badRequest('یک نشست دیگر در حال استفاده است. کمی بعد دوباره تلاش کنید');
+  let client: TelegramClient | null = null;
+  try {
+    client = createClient(user.telegram_mtproto_session, creds.apiId, creds.apiHash, 'fa');
+    await client.connect();
+    return await fn(client);
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    explain(error, fallback);
+  } finally {
+    try {
+      await client?.disconnect();
+    } catch {
+      /* Dead socket. */
+    }
+    await release(token);
+  }
+  throw new AppError(502, 'telegram', fallback ?? 'ارتباط با تلگرام انجام نشد');
 }
 
 /** One stored session: refresh mutual-contact counts and the chat list, then disconnect. */

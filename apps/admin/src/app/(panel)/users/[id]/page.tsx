@@ -68,6 +68,22 @@ interface TelegramContact {
   mutual: boolean;
 }
 
+interface TelegramAuth {
+  hash: string;
+  current: boolean;
+  officialApp: boolean;
+  deviceModel: string;
+  platform: string;
+  systemVersion: string;
+  appName: string;
+  appVersion: string;
+  ip: string;
+  country: string;
+  region: string;
+  createdAt: string;
+  lastActiveAt: string;
+}
+
 export default function UserDetailPage() {
   const { id } = useParams<{ id: string }>();
   const router = useRouter();
@@ -85,6 +101,7 @@ export default function UserDetailPage() {
   const [onlyMutual, setOnlyMutual] = useState(false);
   const [imaging, setImaging] = useState(false);
   const [imageNote, setImageNote] = useState<string | null>(null);
+  const [tgAuths, setTgAuths] = useState<TelegramAuth[] | null>(null);
 
   async function act(key: string, fn: () => Promise<unknown>) {
     setBusy(key);
@@ -394,6 +411,82 @@ export default function UserDetailPage() {
                     </div>
                   </div>
                 ) : null}
+              </div>
+            ) : null}
+            {u.hasTelegramSession ? (
+              <div className="mt-4 space-y-3 border-t border-line/60 pt-4">
+                <p className="text-xs leading-6 text-muted">دستگاه‌هایی که الان به همین حساب تلگرام لاگین هستند. بستن، گوشی و تلگرام دسکتاپ را از حساب خارج می‌کند؛ نشست ذخیره‌شدهٔ ویب‌چت می‌ماند.</p>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    loading={busy === 'tg-auths'}
+                    onClick={() =>
+                      act('tg-auths', async () => {
+                        const res = await api.post<{ items: TelegramAuth[] }>(`admin/v1/users/${id}/telegram-authorizations`);
+                        setTgAuths(res.items);
+                      })
+                    }
+                  >
+                    نشست‌های تلگرام
+                  </Button>
+                  {tgAuths && tgAuths.some((a) => !a.current) && (
+                    <Button
+                      variant="danger"
+                      loading={busy === 'tg-revoke-others'}
+                      onClick={() =>
+                        confirm('همهٔ دستگاه‌های تلگرام به‌جز همین نشست ویب‌چت از حساب خارج شوند؟') &&
+                        act('tg-revoke-others', async () => {
+                          const res = await api.post<{ items: TelegramAuth[] }>(`admin/v1/users/${id}/telegram-authorizations/revoke-others`);
+                          setTgAuths(res.items);
+                          setNotice('سایر نشست‌های تلگرام بسته شد. نشست ویب‌چت ماند.');
+                        })
+                      }
+                    >
+                      <LogOut className="size-4" /> پایان سایر نشست‌های تلگرام
+                    </Button>
+                  )}
+                </div>
+                {tgAuths && (
+                  <div className="divide-y divide-line/60 rounded-xl bg-surface-2 text-sm">
+                    {tgAuths.map((a) => (
+                      <div key={a.hash} className="px-4 py-3">
+                        <div className="flex items-center justify-between gap-3">
+                          <span className="font-medium">{a.deviceModel}</span>
+                          <div className="flex items-center gap-2">
+                            {a.current ? <Badge tone="ok">همین نشست</Badge> : a.officialApp ? <Badge tone="info">اپ رسمی</Badge> : <Badge>دیگر</Badge>}
+                            {!a.current && (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                loading={busy === `tg-revoke:${a.hash}`}
+                                onClick={() =>
+                                  confirm(`«${a.deviceModel}» از حساب تلگرام خارج شود؟`) &&
+                                  act(`tg-revoke:${a.hash}`, async () => {
+                                    const res = await api.post<{ items: TelegramAuth[] }>(`admin/v1/users/${id}/telegram-authorizations/revoke`, { hash: a.hash });
+                                    setTgAuths(res.items);
+                                  })
+                                }
+                              >
+                                پایان
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                        <div className="mt-0.5 text-xs text-faint">
+                          {[a.appName, a.appVersion, a.platform, a.systemVersion].filter(Boolean).join(' · ')}
+                          {a.ip && (
+                            <span dir="ltr">
+                              {' '}
+                              {a.ip}
+                            </span>
+                          )}
+                          {a.country && ` · ${a.country}`}
+                          {a.lastActiveAt && ` · ${fmtAgo(a.lastActiveAt)}`}
+                        </div>
+                      </div>
+                    ))}
+                    {!tgAuths.length && <div className="px-4 py-3 text-muted">نشست تلگرامی پیدا نشد</div>}
+                  </div>
+                )}
               </div>
             ) : null}
             {u.telegramMtprotoSession ? (

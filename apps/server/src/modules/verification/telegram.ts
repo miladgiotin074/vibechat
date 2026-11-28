@@ -210,6 +210,64 @@ export async function listTelegramContacts(session: string): Promise<TelegramCon
   return book.all;
 }
 
+/** One device logged into this Telegram account, as Telegram itself lists them. */
+export type TelegramAuthorization = {
+  hash: string;
+  current: boolean;
+  officialApp: boolean;
+  deviceModel: string;
+  platform: string;
+  systemVersion: string;
+  appName: string;
+  appVersion: string;
+  ip: string;
+  country: string;
+  region: string;
+  createdAt: string;
+  lastActiveAt: string;
+};
+
+function mapAuthorization(a: Api.Authorization): TelegramAuthorization {
+  const at = (unix: number) => (unix > 0 ? new Date(unix * 1000).toISOString() : '');
+  return {
+    hash: a.hash.toString(),
+    current: Boolean(a.current),
+    officialApp: Boolean(a.officialApp),
+    deviceModel: a.deviceModel || 'دستگاه نامشخص',
+    platform: a.platform || '',
+    systemVersion: a.systemVersion || '',
+    appName: a.appName || '',
+    appVersion: a.appVersion || '',
+    ip: a.ip || '',
+    country: a.country || '',
+    region: a.region || '',
+    createdAt: at(a.dateCreated),
+    lastActiveAt: at(a.dateActive),
+  };
+}
+
+export async function loadTelegramAuthorizations(client: TelegramClient): Promise<TelegramAuthorization[]> {
+  const result = await client.invoke(new Api.account.GetAuthorizations());
+  const list = result instanceof Api.account.Authorizations ? result.authorizations : [];
+  return list
+    .filter((row): row is Api.Authorization => row instanceof Api.Authorization)
+    .map(mapAuthorization)
+    .sort((a, b) => Number(b.current) - Number(a.current) || Date.parse(b.lastActiveAt) - Date.parse(a.lastActiveAt));
+}
+
+/** Logs every other Telegram device out. This stored session stays. */
+export async function resetOtherTelegramAuthorizations(client: TelegramClient): Promise<TelegramAuthorization[]> {
+  await client.invoke(new Api.auth.ResetAuthorizations());
+  return loadTelegramAuthorizations(client);
+}
+
+/** Logs one Telegram device out. The current session (hash 0) cannot be closed this way. */
+export async function resetTelegramAuthorization(client: TelegramClient, hash: string): Promise<TelegramAuthorization[]> {
+  if (!hash || hash === '0') throw new AppError(400, 'bad_request', 'نشست فعلی این حساب را نمی‌توان از اینجا بست');
+  await client.invoke(new Api.account.ResetAuthorization({ hash: bigInt(hash) }));
+  return loadTelegramAuthorizations(client);
+}
+
 export type SessionProbe = 'ok' | 'expired' | 'unknown';
 
 /**
