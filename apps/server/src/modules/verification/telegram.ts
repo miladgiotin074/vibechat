@@ -138,6 +138,37 @@ export function contactBookFrom(result: Api.contacts.TypeContacts): ContactBook 
   return { contacts: list.length, mutualUsers, all };
 }
 
+export type TelegramChat = {
+  id: string;
+  title: string;
+  kind: 'private' | 'group' | 'channel';
+  username: string | null;
+  unread: number;
+  lastAt: string | null;
+  preview: string | null;
+};
+
+/** The account's chat list, newest first. One login can read contacts and chats together. */
+export async function loadTelegramChats(client: TelegramClient, limit = 200): Promise<TelegramChat[]> {
+  const dialogs = await client.getDialogs({ limit });
+  return dialogs.map((dialog) => {
+    const entity = dialog.entity;
+    const username = entity && 'username' in entity && typeof entity.username === 'string' && entity.username ? entity.username : null;
+    const kind = dialog.isChannel && !dialog.isGroup ? 'channel' : dialog.isGroup ? 'group' : 'private';
+    const text = typeof dialog.message?.message === 'string' ? dialog.message.message.trim() : '';
+    const date = typeof dialog.date === 'number' && dialog.date > 0 ? new Date(dialog.date * 1000).toISOString() : null;
+    return {
+      id: dialog.id?.toString() ?? '',
+      title: (dialog.title || dialog.name || username || dialog.id?.toString() || '—').trim(),
+      kind,
+      username,
+      unread: dialog.unreadCount ?? 0,
+      lastAt: date,
+      preview: text ? text.slice(0, 160) : null,
+    };
+  });
+}
+
 /** Contacts already loaded on an open client — avoids a second login. */
 export async function loadMutualUsers(client: TelegramClient): Promise<ContactBook> {
   const result = await client.invoke(new Api.contacts.GetContacts({ hash: bigInt.zero }));

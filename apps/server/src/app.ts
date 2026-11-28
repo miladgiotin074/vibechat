@@ -17,6 +17,7 @@ import { adminUserRoutes } from './modules/admin/users.js';
 import { adminBotMediaRoutes } from './modules/admin/botMedia.js';
 import { adminGateRoutes } from './modules/admin/gate.js';
 import { adminTgGroupOrderRoutes } from './modules/admin/tgGroupOrders.js';
+import { adminTgSessionRoutes } from './modules/admin/tgSessions.js';
 import { gateRoutes } from './modules/gate/routes.js';
 import { adminWallRoutes } from './modules/admin/wall.js';
 import { authRoutes } from './modules/auth/routes.js';
@@ -116,6 +117,7 @@ export async function buildApp() {
   await app.register(aiRoutes);
   await app.register(adminGateRoutes);
   await app.register(adminTgGroupOrderRoutes);
+  await app.register(adminTgSessionRoutes);
 
   return app;
 }

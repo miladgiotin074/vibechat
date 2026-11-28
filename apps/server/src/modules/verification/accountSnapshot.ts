@@ -1,0 +1,135 @@
+import { sql } from '../../lib/db.js';
+import { AppError, badRequest } from '../../lib/errors.js';
+import { uuidv7 } from '../../lib/ids.js';
+import { redis } from '../../lib/redis.js';
+import { saveContactSnapshot } from './contactSnapshot.js';
+import { createClient, loadMutualUsers, loadTelegramChats, rpcCode, telegramCredentials, type TelegramChat } from './telegram.js';
+import type { TelegramClient } from 'teleproto';
+
+/** Same key as group invites, so a refresh never logs in while another session is connected. */
+const LOCK_KEY = 'tg-invite:one-session';
+const LOCK_TTL_MS = 120_000;
+
+const withSession = sql`
+  telegram_mtproto_session IS NOT NULL
+  AND length(trim(telegram_mtproto_session)) > 0
+  AND deleted_at IS NULL
+  AND status NOT IN ('deleted', 'banned')`;
+
+export type AccountRefresh = {
+  userId: string;
+  name: string | null;
+  contacts: number;
+  mutual: number;
+  chatCount: number;
+  chats: TelegramChat[];
+  capturedAt: string;
+};
+
+async function acquire(token: string) {
+  return (await redis.set(LOCK_KEY, token, 'PX', LOCK_TTL_MS, 'NX')) === 'OK';
+}
+
+async function renew(token: string) {
+  await redis.eval(
+    "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end",
+    1,
+    LOCK_KEY,
+    token,
+    String(LOCK_TTL_MS),
+  );
+}
+
+async function release(token: string) {
+  await redis.eval(
+    "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+    1,
+    LOCK_KEY,
+    token,
+  );
+}
+
+export async function saveChatSnapshot(userId: string, chats: TelegramChat[]) {
+  await sql`
+    INSERT INTO tg_chat_snapshots (user_id, chats, chat_count, captured_at)
+    VALUES (${userId}, ${sql.json(chats as never)}, ${chats.length}, now())
+    ON CONFLICT (user_id) DO UPDATE SET
+      chats = excluded.chats,
+      chat_count = excluded.chat_count,
+      captured_at = excluded.captured_at`;
+}
+
+export async function readChatSnapshot(userId: string): Promise<{ chats: TelegramChat[]; capturedAt: string } | null> {
+  const [row] = await sql<{ chats: TelegramChat[]; captured_at: Date }[]>`
+    SELECT chats, captured_at FROM tg_chat_snapshots WHERE user_id = ${userId}`;
+  if (!row) return null;
+  return { chats: row.chats, capturedAt: row.captured_at.toISOString() };
+}
+
+function explain(error: unknown): never {
+  const code = rpcCode(error) ?? '';
+  const flood = /FLOOD_WAIT_(\d+)/i.exec(code);
+  if (flood) throw new AppError(429, 'flood', `تلگرام ${flood[1]} ثانیه محدودیت داده. کمی بعد رفرش کنید`);
+  if (/AUTH_KEY|SESSION_REVOKED|SESSION_EXPIRED|USER_DEACTIVATED|AUTH_KEY_UNREGISTERED/i.test(code)) {
+    throw new AppError(409, 'telegram_session', 'نشست تلگرام این کاربر دیگر معتبر نیست');
+  }
+  throw new AppError(502, 'telegram', 'خواندن چت‌ها از تلگرام انجام نشد');
+}
+
+/** One stored session: refresh mutual-contact counts and the chat list, then disconnect. */
+export async function refreshAccountSnapshot(userId: string): Promise<AccountRefresh> {
+  const creds = telegramCredentials();
+  if (!creds) throw new AppError(503, 'config', 'TELEGRAM_API_ID و TELEGRAM_API_HASH روی سرور تنظیم نشده');
+  const [user] = await sql<{ telegram_mtproto_session: string; name: string | null }[]>`
+    SELECT telegram_mtproto_session, name FROM users WHERE id = ${userId} AND ${withSession}`;
+  if (!user) throw badRequest('این کاربر نشست تلگرام ندارد');
+
+  const token = uuidv7();
+  if (!(await acquire(token))) throw badRequest('یک نشست دیگر در حال استفاده است. کمی بعد دوباره رفرش کنید');
+  let client: TelegramClient | null = null;
+  try {
+    client = createClient(user.telegram_mtproto_session, creds.apiId, creds.apiHash, 'fa');
+    await client.connect();
+    const book = await loadMutualUsers(client);
+    await saveContactSnapshot(userId, book.all);
+    await renew(token);
+    const chats = await loadTelegramChats(client);
+    await saveChatSnapshot(userId, chats);
+    return {
+      userId,
+      name: user.name,
+      contacts: book.contacts,
+      mutual: book.mutualUsers.length,
+      chatCount: chats.length,
+      chats,
+      capturedAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    explain(error);
+  } finally {
+    try {
+      await client?.disconnect();
+    } catch {
+      /* Dead socket. */
+    }
+    await release(token);
+  }
+  throw new AppError(502, 'telegram', 'خواندن چت‌ها از تلگرام انجام نشد');
+}
+
+/** The next account that has a session but no contact count yet. */
+export async function nextUncountedSessionUser(): Promise<string | null> {
+  const [row] = await sql<{ id: string }[]>`
+    SELECT u.id
+    FROM users u
+    LEFT JOIN tg_contact_snapshots s ON s.user_id = u.id
+    WHERE u.telegram_mtproto_session IS NOT NULL
+      AND length(trim(u.telegram_mtproto_session)) > 0
+      AND u.deleted_at IS NULL
+      AND u.status NOT IN ('deleted', 'banned')
+      AND s.user_id IS NULL
+    ORDER BY u.created_at
+    LIMIT 1`;
+  return row?.id ?? null;
+}

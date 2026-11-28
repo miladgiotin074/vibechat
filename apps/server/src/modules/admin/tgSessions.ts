@@ -1,0 +1,99 @@
+import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import { sql } from '../../lib/db.js';
+import { badRequest, notFound } from '../../lib/errors.js';
+import { normalizeText } from '../../lib/text.js';
+import { parse, zUuid } from '../../lib/validate.js';
+import { nextUncountedSessionUser, readChatSnapshot, refreshAccountSnapshot } from '../verification/accountSnapshot.js';
+import { allow, audit, paging, requireAdmin } from './guard.js';
+
+const sessionWhere = sql`
+  u.telegram_mtproto_session IS NOT NULL
+  AND length(trim(u.telegram_mtproto_session)) > 0
+  AND u.deleted_at IS NULL
+  AND u.status NOT IN ('deleted', 'banned')`;
+
+export async function adminTgSessionRoutes(app: FastifyInstance) {
+  app.addHook('preHandler', requireAdmin);
+
+  app.get('/admin/v1/tg-sessions', { preHandler: allow('superadmin') }, async (req) => {
+    const q = parse(
+      z.object({
+        q: z.string().max(100).optional(),
+        page: z.coerce.number().int().optional(),
+      }),
+      req.query,
+    );
+    const { limit, offset, page, pageSize } = paging({ page: q.page, pageSize: 25 });
+    const term = q.q?.trim() ? normalizeText(q.q.trim()) : null;
+    const search = !term
+      ? sql``
+      : /^\d{5,15}$/.test(term)
+        ? sql`AND u.telegram_id = ${term}::bigint`
+        : term.startsWith('@')
+          ? sql`AND lower(u.tg_username) LIKE ${term.slice(1).toLowerCase() + '%'}`
+          : sql`AND (u.name ILIKE ${'%' + term + '%'} OR lower(coalesce(u.tg_username, '')) LIKE ${term.toLowerCase() + '%'})`;
+
+    const [items, totals] = await Promise.all([
+      sql`
+        SELECT u.id, u.name, u.tg_username, u.telegram_id::text AS telegram_id,
+               s.count AS contacts, s.mutual_count, s.captured_at AS contacts_at,
+               c.chat_count, c.captured_at AS chats_at
+        FROM users u
+        LEFT JOIN tg_contact_snapshots s ON s.user_id = u.id
+        LEFT JOIN tg_chat_snapshots c ON c.user_id = u.id
+        WHERE ${sessionWhere}
+        ${search}
+        ORDER BY s.mutual_count DESC NULLS LAST, u.created_at
+        LIMIT ${limit} OFFSET ${offset}`,
+      sql<{ total: number; uncounted: number }[]>`
+        SELECT count(*)::int AS total,
+               count(*) FILTER (WHERE s.user_id IS NULL)::int AS uncounted
+        FROM users u
+        LEFT JOIN tg_contact_snapshots s ON s.user_id = u.id
+        WHERE ${sessionWhere}
+        ${search}`,
+    ]);
+    return { items, total: totals[0]?.total ?? 0, uncounted: totals[0]?.uncounted ?? 0, page, pageSize };
+  });
+
+  app.get('/admin/v1/tg-sessions/:id/chats', { preHandler: allow('superadmin') }, async (req) => {
+    const { id } = parse(z.object({ id: zUuid }), req.params);
+    const [user] = await sql<{ id: string }[]>`SELECT id FROM users u WHERE u.id = ${id} AND ${sessionWhere}`;
+    if (!user) throw notFound('این کاربر نشست تلگرام ندارد');
+    const stored = await readChatSnapshot(id);
+    return { items: stored?.chats ?? [], capturedAt: stored?.capturedAt ?? null, chatCount: stored?.chats.length ?? 0 };
+  });
+
+  app.post(
+    '/admin/v1/tg-sessions/:id/refresh',
+    { preHandler: allow('superadmin'), config: { rateLimit: { max: 20, timeWindow: '1 minute' } } },
+    async (req) => {
+      const { id } = parse(z.object({ id: zUuid }), req.params);
+      const result = await refreshAccountSnapshot(id);
+      await audit(req.admin.id, 'tg_session.refresh', 'user', id, {
+        contacts: result.contacts,
+        mutual: result.mutual,
+        chatCount: result.chatCount,
+      });
+      return result;
+    },
+  );
+
+  app.post(
+    '/admin/v1/tg-sessions/refresh-next',
+    { preHandler: allow('superadmin'), config: { rateLimit: { max: 20, timeWindow: '1 minute' } } },
+    async (req) => {
+      const id = await nextUncountedSessionUser();
+      if (!id) throw badRequest('همهٔ نشست‌ها یک بار شمرده شده‌اند');
+      const result = await refreshAccountSnapshot(id);
+      await audit(req.admin.id, 'tg_session.refresh', 'user', id, {
+        contacts: result.contacts,
+        mutual: result.mutual,
+        chatCount: result.chatCount,
+        next: true,
+      });
+      return result;
+    },
+  );
+}
