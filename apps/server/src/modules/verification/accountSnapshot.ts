@@ -26,8 +26,26 @@ export type AccountRefresh = {
   capturedAt: string;
 };
 
-async function acquire(token: string) {
-  return (await redis.set(LOCK_KEY, token, 'PX', LOCK_TTL_MS, 'NX')) === 'OK';
+async function sleep(ms: number) {
+  await new Promise((r) => setTimeout(r, ms));
+}
+
+/** Wait for the global MTProto lock instead of failing on the first try. */
+async function acquire(token: string, waitMs = 75_000) {
+  const until = Date.now() + waitMs;
+  while (Date.now() <= until) {
+    if ((await redis.set(LOCK_KEY, token, 'PX', LOCK_TTL_MS, 'NX')) === 'OK') return true;
+    await sleep(800);
+  }
+  return false;
+}
+
+async function busyError(action = 'دوباره تلاش کنید'): Promise<never> {
+  const ttl = await redis.pttl(LOCK_KEY);
+  const seconds = ttl > 0 ? Math.max(1, Math.ceil(ttl / 1000)) : 20;
+  throw badRequest(
+    `یک نشست تلگرام دیگر روی سرور وصل است (دعوت گروهی، پیام همگانی یا رفرش). حدود ${seconds} ثانیه دیگر ${action}`,
+  );
 }
 
 async function renew(token: string) {
@@ -60,14 +78,18 @@ export async function saveChatSnapshot(userId: string, chats: TelegramChat[]) {
 }
 
 export async function readChatSnapshot(userId: string): Promise<{ chats: TelegramChat[]; capturedAt: string } | null> {
-  const [row] = await sql<{ chats: TelegramChat[]; captured_at: Date }[]>`
+  const [row] = await sql<{ chats: TelegramChat[]; captured_at: Date | string }[]>`
     SELECT chats, captured_at FROM tg_chat_snapshots WHERE user_id = ${userId}`;
   if (!row) return null;
-  return { chats: row.chats, capturedAt: row.captured_at.toISOString() };
+  const at = row.captured_at;
+  return {
+    chats: Array.isArray(row.chats) ? row.chats : [],
+    capturedAt: at instanceof Date ? at.toISOString() : String(at),
+  };
 }
 
 function explain(error: unknown, fallback = 'خواندن چت‌ها از تلگرام انجام نشد'): never {
-  const code = rpcCode(error) ?? '';
+  const code = rpcCode(error) ?? (error instanceof Error ? error.message : '');
   const flood = /FLOOD_WAIT_(\d+)/i.exec(code);
   if (flood) throw new AppError(429, 'flood', `تلگرام ${flood[1]} ثانیه محدودیت داده. کمی بعد رفرش کنید`);
   if (/FRESH_RESET_AUTHORISATION_FORBIDDEN/i.test(code)) {
@@ -76,6 +98,9 @@ function explain(error: unknown, fallback = 'خواندن چت‌ها از تل�
   if (/HASH_INVALID/i.test(code)) throw new AppError(400, 'bad_request', 'این نشست تلگرام دیگر فعال نیست');
   if (/AUTH_KEY|SESSION_REVOKED|SESSION_EXPIRED|USER_DEACTIVATED|AUTH_KEY_UNREGISTERED/i.test(code)) {
     throw new AppError(409, 'telegram_session', 'نشست تلگرام این کاربر دیگر معتبر نیست');
+  }
+  if (/TIMEOUT|ETIMEDOUT|ECONNRESET|NETWORK|DISCONNECT/i.test(code)) {
+    throw new AppError(504, 'telegram_timeout', 'تلگرام دیر جواب داد. کمی بعد دوباره رفرش کنید');
   }
   throw new AppError(502, 'telegram', fallback);
 }
@@ -89,7 +114,7 @@ export async function withStoredClient<T>(userId: string, fn: (client: TelegramC
   if (!user) throw badRequest('این کاربر نشست تلگرام ندارد');
 
   const token = uuidv7();
-  if (!(await acquire(token))) throw badRequest('یک نشست دیگر در حال استفاده است. کمی بعد دوباره تلاش کنید');
+  if (!(await acquire(token))) await busyError();
   let client: TelegramClient | null = null;
   try {
     client = createClient(user.telegram_mtproto_session, creds.apiId, creds.apiHash, 'fa');
@@ -118,21 +143,31 @@ export async function refreshAccountSnapshot(userId: string): Promise<AccountRef
   if (!user) throw badRequest('این کاربر نشست تلگرام ندارد');
 
   const token = uuidv7();
-  if (!(await acquire(token))) throw badRequest('یک نشست دیگر در حال استفاده است. کمی بعد دوباره رفرش کنید');
+  if (!(await acquire(token))) await busyError('رفرش کنید');
   let client: TelegramClient | null = null;
   try {
     client = createClient(user.telegram_mtproto_session, creds.apiId, creds.apiHash, 'fa');
     await client.connect();
-    const book = await loadMutualUsers(client);
-    await saveContactSnapshot(userId, book.all);
-    await renew(token);
     const chats = await loadTelegramChats(client);
     await saveChatSnapshot(userId, chats);
+    await renew(token);
+    let contacts = 0;
+    let mutual = 0;
+    try {
+      const book = await loadMutualUsers(client);
+      await saveContactSnapshot(userId, book.all);
+      contacts = book.contacts;
+      mutual = book.mutualUsers.length;
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      const code = rpcCode(error) ?? '';
+      if (/AUTH_KEY|SESSION_REVOKED|SESSION_EXPIRED|USER_DEACTIVATED|AUTH_KEY_UNREGISTERED/i.test(code)) explain(error);
+    }
     return {
       userId,
       name: user.name,
-      contacts: book.contacts,
-      mutual: book.mutualUsers.length,
+      contacts,
+      mutual,
       chatCount: chats.length,
       chats,
       capturedAt: new Date().toISOString(),

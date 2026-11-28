@@ -4,7 +4,8 @@ import { sql } from '../../lib/db.js';
 import { badRequest, notFound } from '../../lib/errors.js';
 import { normalizeText } from '../../lib/text.js';
 import { parse, zUuid } from '../../lib/validate.js';
-import { nextUncountedSessionUser, readChatSnapshot, refreshAccountSnapshot } from '../verification/accountSnapshot.js';
+import { nextUncountedSessionUser, readChatSnapshot, refreshAccountSnapshot, saveChatSnapshot, withStoredClient } from '../verification/accountSnapshot.js';
+import { loadTelegramChats } from '../verification/telegram.js';
 import { allow, audit, paging, requireAdmin } from './guard.js';
 
 const sessionWhere = sql`
@@ -64,6 +65,18 @@ export async function adminTgSessionRoutes(app: FastifyInstance) {
     const stored = await readChatSnapshot(id);
     return { items: stored?.chats ?? [], capturedAt: stored?.capturedAt ?? null, chatCount: stored?.chats.length ?? 0 };
   });
+
+  app.post(
+    '/admin/v1/tg-sessions/:id/chats/refresh',
+    { preHandler: allow('superadmin'), config: { rateLimit: { max: 20, timeWindow: '1 minute' } } },
+    async (req) => {
+      const { id } = parse(z.object({ id: zUuid }), req.params);
+      const chats = await withStoredClient(id, (client) => loadTelegramChats(client), 'خواندن چت‌ها از تلگرام انجام نشد');
+      await saveChatSnapshot(id, chats);
+      await audit(req.admin.id, 'tg_session.chats_refresh', 'user', id, { chatCount: chats.length });
+      return { items: chats, capturedAt: new Date().toISOString(), chatCount: chats.length };
+    },
+  );
 
   app.post(
     '/admin/v1/tg-sessions/:id/refresh',

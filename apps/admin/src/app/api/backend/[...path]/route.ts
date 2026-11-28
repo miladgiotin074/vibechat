@@ -1,6 +1,8 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { BACKEND_URL, getToken } from '@/lib/session';
 
+export const maxDuration = 180;
+
 /**
  * The browser never sees the admin token: it calls /api/backend/..., and this handler forwards
  * to the API with the token from the httpOnly cookie. Only admin and public meta paths pass.

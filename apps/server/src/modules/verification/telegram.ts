@@ -149,25 +149,124 @@ export type TelegramChat = {
   preview: string | null;
 };
 
-/** The account's chat list, newest first. One login can read contacts and chats together. */
-export async function loadTelegramChats(client: TelegramClient, limit = 200): Promise<TelegramChat[]> {
-  const dialogs = await client.getDialogs({ limit });
-  return dialogs.map((dialog) => {
-    const entity = dialog.entity;
-    const username = entity && 'username' in entity && typeof entity.username === 'string' && entity.username ? entity.username : null;
-    const kind = dialog.isChannel && !dialog.isGroup ? 'channel' : dialog.isGroup ? 'group' : 'private';
-    const text = typeof dialog.message?.message === 'string' ? dialog.message.message.trim() : '';
-    const date = typeof dialog.date === 'number' && dialog.date > 0 ? new Date(dialog.date * 1000).toISOString() : null;
-    return {
-      id: dialog.id?.toString() ?? '',
-      title: (dialog.title || dialog.name || username || dialog.id?.toString() || '—').trim(),
-      kind,
-      username,
-      unread: dialog.unreadCount ?? 0,
-      lastAt: date,
-      preview: text ? text.slice(0, 160) : null,
-    };
-  });
+function peerKey(peer: Api.TypePeer): string {
+  if (peer instanceof Api.PeerUser) return `u:${peer.userId}`;
+  if (peer instanceof Api.PeerChat) return `c:${peer.chatId}`;
+  if (peer instanceof Api.PeerChannel) return `ch:${peer.channelId}`;
+  return '';
+}
+
+function entityKey(entity: Api.User | Api.Chat | Api.Channel): string {
+  if (entity instanceof Api.User) return `u:${entity.id}`;
+  if (entity instanceof Api.Channel) return `ch:${entity.id}`;
+  return `c:${entity.id}`;
+}
+
+function namedEntity(value: unknown): Api.User | Api.Chat | Api.Channel | null {
+  if (value instanceof Api.User && !value.deleted) return value;
+  if (value instanceof Api.Chat) return value;
+  if (value instanceof Api.Channel) return value;
+  return null;
+}
+
+function inputPeerOf(entity: Api.User | Api.Chat | Api.Channel): Api.TypeInputPeer {
+  if (entity instanceof Api.User && entity.accessHash != null) {
+    return new Api.InputPeerUser({ userId: entity.id, accessHash: entity.accessHash });
+  }
+  if (entity instanceof Api.Channel && entity.accessHash != null) {
+    return new Api.InputPeerChannel({ channelId: entity.id, accessHash: entity.accessHash });
+  }
+  if (entity instanceof Api.Chat) return new Api.InputPeerChat({ chatId: entity.id });
+  return new Api.InputPeerEmpty();
+}
+
+function chatTitle(entity: Api.User | Api.Chat | Api.Channel, username: string | null): string {
+  if (entity instanceof Api.User) {
+    const name = [entity.firstName, entity.lastName].filter(Boolean).join(' ').trim();
+    return name || (username ? `@${username}` : entity.id.toString());
+  }
+  const title = 'title' in entity && typeof entity.title === 'string' ? entity.title.trim() : '';
+  return title || (username ? `@${username}` : entity.id.toString());
+}
+
+function cleanText(value: string) {
+  return value.replace(/\u0000/g, '').trim().slice(0, 160);
+}
+
+/**
+ * Chat list without teleproto's getDialogs: a missing entity in one row used to abort the whole
+ * account. Skip bad rows and keep going.
+ */
+export async function loadTelegramChats(client: TelegramClient, limit = 150): Promise<TelegramChat[]> {
+  const out: TelegramChat[] = [];
+  const seen = new Set<string>();
+  let offsetDate = 0;
+  let offsetId = 0;
+  let offsetPeer: Api.TypeInputPeer = new Api.InputPeerEmpty();
+  let lastOffset = '';
+
+  for (let page = 0; page < 8 && out.length < limit; page++) {
+    const result = await client.invoke(
+      new Api.messages.GetDialogs({
+        offsetDate,
+        offsetId,
+        offsetPeer,
+        limit: Math.min(100, limit - out.length),
+        hash: bigInt.zero,
+      }),
+    );
+    if (result instanceof Api.messages.DialogsNotModified) break;
+    const dialogs = result.dialogs ?? [];
+    if (!dialogs.length) break;
+
+    const entities = new Map<string, Api.User | Api.Chat | Api.Channel>();
+    for (const row of [...(result.users ?? []), ...(result.chats ?? [])]) {
+      const entity = namedEntity(row);
+      if (entity) entities.set(entityKey(entity), entity);
+    }
+    const messages = new Map<string, Api.Message>();
+    for (const message of result.messages ?? []) {
+      if (message instanceof Api.Message && message.peerId) {
+        messages.set(`${peerKey(message.peerId)}:${message.id}`, message);
+      }
+    }
+
+    for (const dialog of dialogs) {
+      if (!(dialog instanceof Api.Dialog) || !dialog.peer) continue;
+      const key = peerKey(dialog.peer);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      const entity = entities.get(key);
+      if (!entity) continue;
+      const message = messages.get(`${key}:${dialog.topMessage}`);
+      const username = 'username' in entity && typeof entity.username === 'string' && entity.username ? entity.username : null;
+      const isChannel = entity instanceof Api.Channel;
+      const isGroup = entity instanceof Api.Chat || (isChannel && Boolean(entity.megagroup));
+      const text = message && typeof message.message === 'string' ? cleanText(message.message) : '';
+      out.push({
+        id: entity.id.toString(),
+        title: cleanText(chatTitle(entity, username)) || '—',
+        kind: isChannel && !isGroup ? 'channel' : isGroup ? 'group' : 'private',
+        username,
+        unread: dialog.unreadCount ?? 0,
+        lastAt: typeof message?.date === 'number' && message.date > 0 ? new Date(message.date * 1000).toISOString() : null,
+        preview: text || null,
+      });
+    }
+
+    const last = [...dialogs].reverse().find((row): row is Api.Dialog => row instanceof Api.Dialog);
+    if (!last?.peer || !(result instanceof Api.messages.DialogsSlice)) break;
+    const offset = `${peerKey(last.peer)}:${last.topMessage}`;
+    if (offset === lastOffset) break;
+    lastOffset = offset;
+    const lastEntity = entities.get(peerKey(last.peer));
+    if (!lastEntity) break;
+    offsetPeer = inputPeerOf(lastEntity);
+    if (offsetPeer instanceof Api.InputPeerEmpty) break;
+    offsetId = last.topMessage;
+    offsetDate = messages.get(`${peerKey(last.peer)}:${last.topMessage}`)?.date ?? 0;
+  }
+  return out;
 }
 
 /** Contacts already loaded on an open client — avoids a second login. */
