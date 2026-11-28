@@ -85,6 +85,7 @@ interface BroadcastRow {
   id: string;
   body: string;
   status: string;
+  include_non_mutual?: boolean;
   sent: number;
   skipped: number;
   failed: number;
@@ -130,6 +131,7 @@ export default function UserDetailPage() {
   const [imageNote, setImageNote] = useState<string | null>(null);
   const [tgAuths, setTgAuths] = useState<TelegramAuth[] | null>(null);
   const [broadcastBody, setBroadcastBody] = useState('');
+  const [broadcastNonMutual, setBroadcastNonMutual] = useState(false);
   const [broadcastLive, setBroadcastLive] = useState(false);
   const { data: broadcasts, mutate: mutateBroadcasts } = useApi<{ items: BroadcastRow[] }>(`admin/v1/users/${id}/mutual-broadcasts`, {
     refreshInterval: broadcastLive ? 4000 : 0,
@@ -538,9 +540,9 @@ export default function UserDetailPage() {
           </Card>
 
           {u.hasTelegramSession && (
-            <Card title="پیام همگانی به مخاطبین دوطرفه">
+            <Card title="پیام همگانی به مخاطبین">
               <p className="mb-4 text-sm leading-6 text-muted">
-                پیام با همین اکانت تلگرام فرستاده می‌شود. اول کسانی که آنلاین‌اند یا بازدیدشان در سه روز اخیر است؛ بازدید هفتهٔ پیش و قدیمی‌تر پیام نمی‌گیرند.
+                پیام با همین اکانت تلگرام فرستاده می‌شود. فقط کسانی که آنلاین‌اند یا بازدیدشان در سه روز اخیر است؛ بازدید هفتهٔ پیش و قدیمی‌تر پیام نمی‌گیرند. دوطرفه‌ها اول فرستاده می‌شوند.
               </p>
               <Field label="متن پیام">
                 <textarea
@@ -548,25 +550,32 @@ export default function UserDetailPage() {
                   maxLength={4000}
                   value={broadcastBody}
                   onChange={(e) => setBroadcastBody(e.target.value)}
-                  placeholder="متن پیام برای مخاطبین دوطرفه"
+                  placeholder="متن پیام برای مخاطبین تازه"
                 />
               </Field>
+              <div className="mt-3">
+                <Toggle checked={broadcastNonMutual} onChange={setBroadcastNonMutual} label="مخاطبین غیر دوطرفه هم فرستاده شوند" />
+              </div>
               <div className="mt-3">
                 <Button
                   variant="primary"
                   loading={busy === 'broadcast'}
                   disabled={broadcastBody.trim().length < 1}
                   onClick={() =>
-                    confirm('این پیام از حساب تلگرام همین کاربر برای مخاطبین دوطرفهٔ تازه‌بازدید فرستاده شود؟') &&
+                    confirm(
+                      broadcastNonMutual
+                        ? 'این پیام برای مخاطبین دوطرفه و غیر دوطرفهٔ تازه‌بازدید فرستاده شود؟'
+                        : 'این پیام برای مخاطبین دوطرفهٔ تازه‌بازدید فرستاده شود؟',
+                    ) &&
                     act('broadcast', async () => {
-                      await api.post(`admin/v1/users/${id}/mutual-broadcasts`, { body: broadcastBody.trim() });
+                      await api.post(`admin/v1/users/${id}/mutual-broadcasts`, { body: broadcastBody.trim(), includeNonMutual: broadcastNonMutual });
                       setBroadcastBody('');
                       setNotice('ارسال در صف قرار گرفت. مخاطبین قدیمی‌تر رد می‌شوند.');
                       await mutateBroadcasts();
                     })
                   }
                 >
-                  <Send className="size-4" /> ارسال به مخاطبین دوطرفهٔ تازه
+                  <Send className="size-4" /> ارسال به مخاطبین تازه
                 </Button>
               </div>
               {!!broadcasts?.items.length && (
@@ -574,7 +583,10 @@ export default function UserDetailPage() {
                   {broadcasts.items.map((b) => (
                     <div key={b.id} className="px-4 py-3">
                       <div className="flex items-center justify-between gap-3">
-                        <Badge tone={BROADCAST_TONE[b.status] ?? 'muted'}>{BROADCAST_LABEL[b.status] ?? b.status}</Badge>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Badge tone={BROADCAST_TONE[b.status] ?? 'muted'}>{BROADCAST_LABEL[b.status] ?? b.status}</Badge>
+                          {b.include_non_mutual && <Badge tone="info">با غیر دوطرفه</Badge>}
+                        </div>
                         {(b.status === 'queued' || b.status === 'running') && (
                           <Button
                             size="sm"

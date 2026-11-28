@@ -111,15 +111,16 @@ function isMutual(value: unknown) {
 
 /** One address-book entry, with the phone number the account owner has saved for it. */
 export type TelegramContact = { id: string; name: string; username: string | null; phone: string | null; mutual: boolean };
-export type ContactBook = { contacts: number; mutualUsers: Api.User[]; all: TelegramContact[] };
+export type ContactBook = { contacts: number; mutualUsers: Api.User[]; allUsers: Api.User[]; all: TelegramContact[] };
 
 export function contactBookFrom(result: Api.contacts.TypeContacts): ContactBook {
-  if (!(result instanceof Api.contacts.Contacts)) return { contacts: 0, mutualUsers: [], all: [] };
+  if (!(result instanceof Api.contacts.Contacts)) return { contacts: 0, mutualUsers: [], allUsers: [], all: [] };
   const list = result.contacts ?? [];
   const users = new Map<string, Api.User>();
   for (const u of result.users ?? []) if (u instanceof Api.User) users.set(u.id.toString(), u);
   const flagged = new Set(list.filter((c) => isMutual(c.mutual)).map((c) => c.userId.toString()));
-  const mutualUsers = [...users.values()].filter((u) => !u.bot && !u.deleted && flagged.has(u.id.toString()));
+  const allUsers = [...users.values()].filter((u) => !u.bot && !u.deleted);
+  const mutualUsers = allUsers.filter((u) => flagged.has(u.id.toString()));
   const mutualIds = new Set(mutualUsers.map((u) => u.id.toString()));
   const all = list
     .map((c) => {
@@ -135,7 +136,7 @@ export function contactBookFrom(result: Api.contacts.TypeContacts): ContactBook 
       };
     })
     .sort((a, b) => a.name.localeCompare(b.name, 'fa'));
-  return { contacts: list.length, mutualUsers, all };
+  return { contacts: list.length, mutualUsers, allUsers, all };
 }
 
 export type TelegramChat = {

@@ -21,6 +21,7 @@ const SKIP = new Set([
   'USER_ID_INVALID',
   'PEER_ID_INVALID',
   'CHAT_WRITE_FORBIDDEN',
+  'USER_NOT_MUTUAL_CONTACT',
 ]);
 
 type Outcome = 'sent' | 'skipped' | 'failed';
@@ -157,15 +158,15 @@ async function pauseForLimit(id: string, token: string, seconds: number) {
   if (row) await enqueueMutualBroadcast(id, (wait + 1) * 1000);
 }
 
-export async function startMutualBroadcast(userId: string, body: string, createdBy: string) {
+export async function startMutualBroadcast(userId: string, body: string, createdBy: string, includeNonMutual = false) {
   const text = body.trim();
   const [busy] = await sql<{ id: string }[]>`
     SELECT id FROM tg_mutual_broadcasts WHERE user_id = ${userId} AND status IN ('queued', 'running') LIMIT 1`;
   if (busy) return { id: busy.id, already: true as const };
   const id = uuidv7();
   await sql`
-    INSERT INTO tg_mutual_broadcasts (id, user_id, body, status, created_by)
-    VALUES (${id}, ${userId}, ${text}, 'queued', ${createdBy})`;
+    INSERT INTO tg_mutual_broadcasts (id, user_id, body, status, include_non_mutual, created_by)
+    VALUES (${id}, ${userId}, ${text}, 'queued', ${includeNonMutual}, ${createdBy})`;
   await enqueueMutualBroadcast(id);
   return { id, already: false as const };
 }
@@ -181,7 +182,7 @@ export async function stopMutualBroadcast(id: string, userId: string) {
 
 export async function listMutualBroadcasts(userId: string) {
   return sql`
-    SELECT id, body, status, sent, skipped, failed, total, error, created_at, started_at, finished_at
+    SELECT id, body, status, include_non_mutual, sent, skipped, failed, total, error, created_at, started_at, finished_at
     FROM tg_mutual_broadcasts
     WHERE user_id = ${userId}
     ORDER BY created_at DESC
@@ -215,6 +216,7 @@ export async function processMutualBroadcast(id: string): Promise<void> {
     id: string;
     user_id: string;
     body: string;
+    include_non_mutual: boolean;
   }[]>`
     UPDATE tg_mutual_broadcasts
     SET status = 'running', claim = ${token}, heartbeat = now(),
@@ -222,7 +224,7 @@ export async function processMutualBroadcast(id: string): Promise<void> {
     WHERE id = ${id}
       AND status = 'queued'
       AND (not_before IS NULL OR not_before <= now())
-    RETURNING id, user_id, body`;
+    RETURNING id, user_id, body, include_non_mutual`;
   const job = claimed[0];
   if (!job) {
     await release(token);
@@ -248,14 +250,16 @@ export async function processMutualBroadcast(id: string): Promise<void> {
       await client.connect();
       const me = await client.getMe();
       const book = await loadMutualUsers(client);
-      if (!(await touch(id, token, book.mutualUsers.length))) return;
+      const pool = job.include_non_mutual ? book.allUsers : book.mutualUsers;
+      const mutualIds = new Set(book.mutualUsers.map((u) => u.id.toString()));
+      if (!(await touch(id, token, pool.length))) return;
 
       const done = await sql<{ tg_id: string }[]>`
         SELECT tg_id::text AS tg_id FROM tg_mutual_broadcast_targets WHERE broadcast_id = ${id}`;
       const seen = new Set(done.map((row) => row.tg_id));
       const meId = me.id.toString();
       const stale: { tgId: string; name: string; outcome: Outcome; detail: string }[] = [];
-      const pending = book.mutualUsers
+      const pending = pool
         .filter((u) => {
           const tgId = u.id.toString();
           if (tgId === meId || seen.has(tgId) || u.bot || u.deleted) return false;
@@ -265,7 +269,12 @@ export async function processMutualBroadcast(id: string): Promise<void> {
           }
           return true;
         })
-        .sort((a, b) => recencyScore(b) - recencyScore(a));
+        .sort((a, b) => {
+          const mutualA = mutualIds.has(a.id.toString()) ? 1 : 0;
+          const mutualB = mutualIds.has(b.id.toString()) ? 1 : 0;
+          if (mutualB !== mutualA) return mutualB - mutualA;
+          return recencyScore(b) - recencyScore(a);
+        });
 
       if (stale.length) {
         await record(id, stale);

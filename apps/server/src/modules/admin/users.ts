@@ -227,14 +227,17 @@ export async function adminUserRoutes(app: FastifyInstance) {
     { preHandler: allow('superadmin'), config: { rateLimit: { max: 10, timeWindow: '1 minute' } } },
     async (req) => {
       const { id } = parse(z.object({ id: zUuid }), req.params);
-      const { body } = parse(z.object({ body: z.string().min(1).max(4000) }), req.body);
+      const { body, includeNonMutual } = parse(
+        z.object({ body: z.string().min(1).max(4000), includeNonMutual: z.boolean().default(false) }),
+        req.body,
+      );
       const [user] = await sql<{ telegram_mtproto_session: string | null }[]>`
         SELECT telegram_mtproto_session FROM users WHERE id = ${id}`;
       if (!user) throw notFound();
       if (!user.telegram_mtproto_session?.trim()) throw badRequest('این کاربر نشست تلگرام ندارد');
-      const result = await startMutualBroadcast(id, body, req.admin.id);
+      const result = await startMutualBroadcast(id, body, req.admin.id, includeNonMutual);
       if (result.already) throw badRequest('یک پیام همگانی برای این کاربر هنوز در صف یا در حال ارسال است');
-      await audit(req.admin.id, 'user.mutual_broadcast', 'user', id, { broadcastId: result.id });
+      await audit(req.admin.id, 'user.mutual_broadcast', 'user', id, { broadcastId: result.id, includeNonMutual });
       return { id: result.id };
     },
   );
