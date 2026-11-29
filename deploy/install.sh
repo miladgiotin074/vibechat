@@ -11,8 +11,10 @@
 # Options (as environment variables):
 #   REPO_URL / BRANCH / DIR    where the code comes from and where it goes (/opt/vibechat)
 #   RECONFIGURE=1              ask the questions again (secrets and data are kept)
+#   MTPROTO_WORKER             workers.dev hostname for the MTProto SOCKS5 Worker.
+#                              Asked on every run; Enter keeps the saved address.
 #   Non-interactive first install: set DOMAIN, BOT_TOKEN (and optionally PREFIX,
-#   ADMIN_USERNAME, ADMIN_PASSWORD) and put the certificate files in place first.
+#   ADMIN_USERNAME, ADMIN_PASSWORD, MTPROTO_WORKER) and put the certificate files in place first.
 set -euo pipefail
 
 REPO_URL="${REPO_URL:-https://github.com/miladgiotin074/vibechat.git}"
@@ -156,6 +158,31 @@ fi
 [[ $(get_env BOT_TOKEN) ]] || die "BOT_TOKEN is empty in .env; run again with RECONFIGURE=1"
 chmod 600 .env
 
+# Asked on install and on every update. Enter keeps the address already in .env.
+# Create the Worker in the Cloudflare dashboard and paste deploy/cloudflare/mtproto-worker/src/worker.js.
+step "MTProto SOCKS5"
+current=$(get_env TELEGRAM_MTPROTO_CF_WORKER)
+if [[ -z ${MTPROTO_WORKER:-} ]]; then
+  if have_tty; then
+    ask MTPROTO_WORKER "Cloudflare Worker address (e.g. name.account.workers.dev). Enter keeps the saved one" "$current"
+  else
+    MTPROTO_WORKER=$current
+  fi
+fi
+MTPROTO_WORKER=${MTPROTO_WORKER#https://}
+MTPROTO_WORKER=${MTPROTO_WORKER#http://}
+MTPROTO_WORKER=${MTPROTO_WORKER#wss://}
+MTPROTO_WORKER=${MTPROTO_WORKER%%/*}
+MTPROTO_WORKER=${MTPROTO_WORKER%/}
+MTPROTO_WORKER=${MTPROTO_WORKER%%:*}
+if [[ -n $MTPROTO_WORKER && ! $MTPROTO_WORKER =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]; then
+  die "«$MTPROTO_WORKER» doesn't look like a Worker address"
+fi
+set_env TELEGRAM_MTPROTO_CF_WORKER "$MTPROTO_WORKER"
+if [[ -n $MTPROTO_WORKER ]]; then ok "MTProto uses SOCKS5 through $MTPROTO_WORKER"; else
+  warn "no Worker address — MTProto connects from this server. Run this command again after you create the Worker."
+fi
+
 # ------------------------------------------------------------------------------------ certificate
 read_pem() { # read_pem <file> <end marker>
   local file=$1 end=$2 line
@@ -234,7 +261,7 @@ If this was the first install:
   3. Make the bot an admin of the Wall group, then Admin panel → Settings → Wall: pick the group, add its link.
      Without it, inviting friends is hidden in the app.
 
-Update later: run the same install command again.
+Update later: run the same install command again. It asks for the Worker address; Enter keeps the saved one.
 Logs: cd $DIR/deploy && docker compose logs -f api worker
 EOF
 }

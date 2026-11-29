@@ -5,6 +5,7 @@ import { env } from '../../config.js';
 import { sql } from '../../lib/db.js';
 import { AppError } from '../../lib/errors.js';
 import { invalidateUser } from '../auth/guard.js';
+import { mtprotoSocksTransport } from './mtprotoSocks.js';
 import type { AuthResponse, CodeDelivery, CodeDeliveryType, NextCodeType, PublicUser } from './types.js';
 
 const DELIVERIES = new Set<CodeDeliveryType>([
@@ -411,9 +412,11 @@ export function telegramCredentials() {
 }
 
 export function createClient(session: string, apiId: number, apiHash: string, locale: string) {
+  const transport = mtprotoSocksTransport();
   return new TelegramClient(new StringSession(session), apiId, apiHash, {
     connectionRetries: 5,
     timeout: 25,
+    ...(transport ? { transport } : {}),
     deviceModel: "Telegram Mini App",
     systemVersion: "Android",
     appVersion: "1.0.0",

@@ -1,0 +1,8 @@
+name = "vibechat-mtproto"
+main = "src/worker.js"
+compatibility_date = "2024-09-23"
+
+# Optional shared secret. Prefer `npx wrangler secret put AUTH_TOKEN`.
+# Same value as TELEGRAM_MTPROTO_CF_WORKER_TOKEN (SOCKS5 password + ?token= on the WebSocket).
+# [vars]
+# AUTH_TOKEN = "change-me"

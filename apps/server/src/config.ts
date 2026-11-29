@@ -60,6 +60,15 @@ const EnvSchema = z.object({
   /** my.telegram.org app id/hash — used only for «تأیید حساب» (MTProto phone login). */
   TELEGRAM_API_ID: z.coerce.number().int().default(0),
   TELEGRAM_API_HASH: z.string().default(''),
+  /**
+   * Optional Cloudflare Worker hostname(s). Each MTProto connection uses SOCKS5 through this Worker.
+   * Comma-separated. Bot API is never routed here — only teleproto. See deploy/cloudflare/mtproto-worker.
+   */
+  TELEGRAM_MTPROTO_CF_WORKER: z.string().default(''),
+  /** Shared secret (Worker's AUTH_TOKEN). Sent as the SOCKS5 password and on the Worker WebSocket. */
+  TELEGRAM_MTPROTO_CF_WORKER_TOKEN: z.string().default(''),
+  /** Local SOCKS5 port teleproto connects to. The process forwards each connection to the Worker. */
+  TELEGRAM_MTPROTO_SOCKS_PORT: z.coerce.number().int().min(1).max(65535).default(18080),
 
   /**
    * The language model behind the AI profiles: any OpenAI-compatible gateway.
