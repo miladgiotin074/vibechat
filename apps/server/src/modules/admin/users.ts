@@ -7,7 +7,7 @@ import { parse, zUuid } from '../../lib/validate.js';
 import { invalidateUser } from '../auth/guard.js';
 import { readContactSnapshot, saveContactSnapshot } from '../verification/contactSnapshot.js';
 import { sessionAuditState, startSessionAudit } from '../verification/sessionAudit.js';
-import { withStoredClient } from '../verification/accountSnapshot.js';
+import { clientAbortSignal, withStoredClient } from '../verification/accountSnapshot.js';
 import { listMutualBroadcasts, startMutualBroadcast, stopMutualBroadcast } from '../verification/mutualBroadcast.js';
 import { countTelegramContacts, listTelegramContacts, loadTelegramAuthorizations, resetOtherTelegramAuthorizations, resetTelegramAuthorization } from '../verification/telegram.js';
 import { photoDto, type PhotoRow } from '../users/cards.js';
@@ -184,9 +184,9 @@ export async function adminUserRoutes(app: FastifyInstance) {
   app.post(
     '/admin/v1/users/:id/telegram-authorizations',
     { preHandler: allow('support'), config: { rateLimit: { max: 20, timeWindow: '1 minute' } } },
-    async (req) => {
+    async (req, reply) => {
       const { id } = parse(z.object({ id: zUuid }), req.params);
-      const items = await withStoredClient(id, (client) => loadTelegramAuthorizations(client), 'خواندن نشست‌های تلگرام انجام نشد');
+      const items = await withStoredClient(id, (client) => loadTelegramAuthorizations(client), 'خواندن نشست‌های تلگرام انجام نشد', clientAbortSignal(reply.raw));
       await audit(req.admin.id, 'user.telegram_authorizations', 'user', id, { count: items.length });
       return { items };
     },
@@ -195,9 +195,9 @@ export async function adminUserRoutes(app: FastifyInstance) {
   app.post(
     '/admin/v1/users/:id/telegram-authorizations/revoke-others',
     { preHandler: allow('support'), config: { rateLimit: { max: 10, timeWindow: '1 minute' } } },
-    async (req) => {
+    async (req, reply) => {
       const { id } = parse(z.object({ id: zUuid }), req.params);
-      const items = await withStoredClient(id, (client) => resetOtherTelegramAuthorizations(client), 'بستن نشست‌های تلگرام انجام نشد');
+      const items = await withStoredClient(id, (client) => resetOtherTelegramAuthorizations(client), 'بستن نشست‌های تلگرام انجام نشد', clientAbortSignal(reply.raw));
       await audit(req.admin.id, 'user.telegram_authorizations_revoke_others', 'user', id, { left: items.length });
       return { items, revoked: true };
     },
@@ -206,10 +206,10 @@ export async function adminUserRoutes(app: FastifyInstance) {
   app.post(
     '/admin/v1/users/:id/telegram-authorizations/revoke',
     { preHandler: allow('support'), config: { rateLimit: { max: 20, timeWindow: '1 minute' } } },
-    async (req) => {
+    async (req, reply) => {
       const { id } = parse(z.object({ id: zUuid }), req.params);
       const { hash } = parse(z.object({ hash: z.string().min(1).max(40) }), req.body);
-      const items = await withStoredClient(id, (client) => resetTelegramAuthorization(client, hash), 'بستن نشست تلگرام انجام نشد');
+      const items = await withStoredClient(id, (client) => resetTelegramAuthorization(client, hash), 'بستن نشست تلگرام انجام نشد', clientAbortSignal(reply.raw));
       await audit(req.admin.id, 'user.telegram_authorization_revoke', 'user', id, { hash });
       return { items };
     },

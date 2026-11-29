@@ -414,8 +414,8 @@ export function telegramCredentials() {
 export function createClient(session: string, apiId: number, apiHash: string, locale: string) {
   const transport = mtprotoSocksTransport();
   return new TelegramClient(new StringSession(session), apiId, apiHash, {
-    connectionRetries: 5,
-    timeout: 25,
+    connectionRetries: 2,
+    timeout: 20,
     ...(transport ? { transport } : {}),
     deviceModel: "Telegram Mini App",
     systemVersion: "Android",

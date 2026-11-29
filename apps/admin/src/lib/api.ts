@@ -13,17 +13,29 @@ export class ApiError extends Error {
 }
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const res = await fetch(`/api/backend/${path.replace(/^\//, '')}`, {
-    method,
-    headers: body !== undefined ? { 'content-type': 'application/json' } : undefined,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`/api/backend/${path.replace(/^\//, '')}`, {
+      method,
+      headers: body !== undefined ? { 'content-type': 'application/json' } : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(method === 'GET' ? 25_000 : 80_000),
+    });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw new ApiError(504, 'سرور دیر جواب داد. کمی بعد دوباره تلاش کنید');
+    }
+    throw new ApiError(502, 'خطا در ارتباط با سرور');
+  }
   if (res.status === 401 && path.startsWith('admin/')) {
     window.location.href = '/login';
     throw new ApiError(401, 'نشست منقضی شده است');
   }
   const data = await res.json().catch(() => null);
-  if (!res.ok) throw new ApiError(res.status, data?.message ?? 'خطا در ارتباط با سرور', data?.code);
+  if (!res.ok) {
+    const late = res.status === 502 || res.status === 504 || res.status === 524;
+    throw new ApiError(res.status, data?.message ?? (late ? 'سرور دیر جواب داد. کمی بعد دوباره تلاش کنید' : 'خطا در ارتباط با سرور'), data?.code);
+  }
   return data as T;
 }
 

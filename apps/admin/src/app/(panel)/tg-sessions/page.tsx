@@ -60,7 +60,7 @@ export default function TgSessionsPage() {
   const [chats, setChats] = useState<ChatRow[] | null>(null);
   const [chatsAt, setChatsAt] = useState<string | null>(null);
 
-  const { data, mutate, isLoading } = useApi<ListResponse>(`admin/v1/tg-sessions${qs({ page, q: query || undefined })}`);
+  const { data, mutate, isLoading, error: loadError } = useApi<ListResponse>(`admin/v1/tg-sessions${qs({ page, q: query || undefined })}`);
 
   async function run(key: string, task: () => Promise<void>) {
     setBusy(key);
@@ -116,7 +116,7 @@ export default function TgSessionsPage() {
           </Button>
         }
       />
-      <ErrorBox error={error} />
+      <ErrorBox error={error ?? loadError} />
       <form
         className="mb-4 flex gap-2"
         onSubmit={(e) => {
@@ -130,7 +130,7 @@ export default function TgSessionsPage() {
       </form>
       {isLoading ? (
         <Spinner />
-      ) : !data?.items.length ? (
+      ) : loadError ? null : !data?.items.length ? (
         <Empty icon={<MessagesSquare className="size-6" />} title="نشستی پیدا نشد" hint="فقط کاربرهایی که به اکانت تلگرام لاگین کرده‌اند این‌جا هستند." />
       ) : (
         <div className="card divide-y divide-line/60">
