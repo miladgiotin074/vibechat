@@ -78,7 +78,7 @@ curl -fsSL https://raw.githubusercontent.com/miladgiotin074/vibechat/main/deploy
 
 ## به‌روزرسانی
 
-همان دستور نصب را دوباره اجرا کنید. کد جدید را می‌گیرد، آدرس ورکر را می‌پرسد (Enter = قبلی) و دوباره می‌سازد؛ بقیهٔ `.env`، گواهی و داده‌ها دست نمی‌خورند. برای تغییر جواب سؤال‌های دیگر (مثلاً دامنه یا توکن):
+همان دستور نصب را دوباره اجرا کنید. کد جدید را می‌گیرد، آدرس ورکر را می‌پرسد (Enter = قبلی) و دوباره می‌سازد؛ بقیهٔ `.env`، گواهی و داده‌ها دست نمی‌خورند. اگر سؤال آدرس نیامد، اسکریپتِ روی خود سرور را اجرا کنید: `bash /opt/vibechat/deploy/install.sh`. برای تغییر جواب سؤال‌های دیگر (مثلاً دامنه یا توکن):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/miladgiotin074/vibechat/main/deploy/install.sh | RECONFIGURE=1 bash

@@ -79,6 +79,13 @@ else
 fi
 cd "$DIR/deploy"
 
+# curl | bash runs the script it downloaded, not the file git just pulled. Hand off to the
+# copy on disk so a new question in this file is actually asked.
+if [[ ${VIBE_INSTALL_EXEC:-0} != 1 ]]; then
+  export VIBE_INSTALL_EXEC=1
+  exec bash "$DIR/deploy/install.sh" "$@"
+fi
+
 # ------------------------------------------------------------------------------------ server
 if [[ ! -f $MARKER ]]; then
   step "preparing the server (Docker, tuning, firewall) — once"
@@ -163,10 +170,12 @@ chmod 600 .env
 step "MTProto SOCKS5"
 current=$(get_env TELEGRAM_MTPROTO_CF_WORKER)
 if [[ -z ${MTPROTO_WORKER:-} ]]; then
-  if have_tty; then
+  if [[ -r /dev/tty && -w /dev/tty ]]; then
+    printf '\n' >"$TTY"
     ask MTPROTO_WORKER "Cloudflare Worker address (e.g. name.account.workers.dev). Enter keeps the saved one" "$current"
   else
     MTPROTO_WORKER=$current
+    warn "no terminal, so the Worker address was not asked"
   fi
 fi
 MTPROTO_WORKER=${MTPROTO_WORKER#https://}
