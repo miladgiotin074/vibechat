@@ -3,14 +3,11 @@ import { Api, TelegramClient } from 'teleproto';
 import { sql } from '../../lib/db.js';
 import { uuidv7 } from '../../lib/ids.js';
 import { enqueueGroupInvite, enqueueGroupInvites } from '../../lib/queue.js';
-import { redis } from '../../lib/redis.js';
 import { createClient, loadMutualUsers, rpcCode, telegramCredentials } from './telegram.js';
 
 const STALE_AFTER = sql`interval '3 minutes'`;
 /** Exact last-seen older than this is not «recently». A week or more is never invited. */
 const RECENT_SECONDS = 3 * 24 * 60 * 60;
-const LOCK_KEY = 'tg-invite:one-session';
-const LOCK_TTL_MS = 90_000;
 
 const STOP = new Set([
   'CHAT_ADMIN_REQUIRED',
@@ -171,30 +168,6 @@ async function ensureMember(client: TelegramClient, raw: string): Promise<Target
   }
   if (entity instanceof Api.ChannelForbidden || entity instanceof Api.ChatForbidden) throw new Error('CHANNEL_PRIVATE');
   return toTarget(entity);
-}
-
-async function acquireLock(token: string) {
-  return (await redis.set(LOCK_KEY, token, 'PX', LOCK_TTL_MS, 'NX')) === 'OK';
-}
-
-async function renewLock(token: string) {
-  const kept = await redis.eval(
-    "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end",
-    1,
-    LOCK_KEY,
-    token,
-    String(LOCK_TTL_MS),
-  );
-  return kept === 1;
-}
-
-async function releaseLock(token: string) {
-  await redis.eval(
-    "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
-    1,
-    LOCK_KEY,
-    token,
-  );
 }
 
 async function stillRunning(runId: string, token: string) {
@@ -370,23 +343,9 @@ async function saveSession(client: TelegramClient, userId: string, previous: str
   }
 }
 
-/** One account, start to finish. The next session connects only after this one disconnects. */
+/** One account, start to finish. Other accounts run at the same time. */
 export async function processGroupInviteRun(runId: string): Promise<void> {
-  const token = uuidv7();
-  if (!(await acquireLock(token))) {
-    const [row] = await sql<{ status: string; not_before: Date | string | null }[]>`
-      SELECT status, not_before FROM tg_group_order_runs WHERE id = ${runId}`;
-    if (row && (row.status === 'queued' || row.status === 'running')) {
-      const due = row.not_before ? new Date(row.not_before).getTime() - Date.now() : 0;
-      await enqueueGroupInvite(runId, Math.max(due, 15_000));
-    }
-    return;
-  }
-  try {
-    await runOneAccount(runId, token);
-  } finally {
-    await releaseLock(token);
-  }
+  await runOneAccount(runId, uuidv7());
 }
 
 async function runOneAccount(runId: string, token: string): Promise<void> {
@@ -494,7 +453,7 @@ async function runOneAccount(runId: string, token: string): Promise<void> {
         const delayMs = Math.min(Math.max(live.delay_ms, 500), 120_000);
         const step = await inviteUsers(client, target, pending.splice(0, batchSize));
         await recordInvites(run.order_id, run.user_id, step.rows);
-        if (!(await touch(runId, token)) || !(await renewLock(token))) return;
+        if (!(await touch(runId, token))) return;
         if (step.halt && limitWait(step.halt) != null) {
           await leaveForLimit(runId, run.order_id, token, limitWait(step.halt)!);
           return;

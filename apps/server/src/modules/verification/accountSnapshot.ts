@@ -1,17 +1,11 @@
 import type { ServerResponse } from 'node:http';
 import { sql } from '../../lib/db.js';
 import { AppError, badRequest } from '../../lib/errors.js';
-import { uuidv7 } from '../../lib/ids.js';
-import { redis } from '../../lib/redis.js';
 import { saveContactSnapshot } from './contactSnapshot.js';
 import { createClient, loadMutualUsers, loadTelegramChats, rpcCode, telegramCredentials, type TelegramChat } from './telegram.js';
 import type { TelegramClient } from 'teleproto';
 
-/** Same key as group invites, so a refresh never logs in while another session is connected. */
-const LOCK_KEY = 'tg-invite:one-session';
-const LOCK_TTL_MS = 120_000;
 /** Stay under Cloudflare's 100s proxy limit so the panel gets JSON instead of an HTML timeout. */
-const LOCK_WAIT_MS = 12_000;
 const WORK_MS = 60_000;
 
 const withSession = sql`
@@ -34,51 +28,13 @@ async function sleep(ms: number) {
   await new Promise((r) => setTimeout(r, ms));
 }
 
-/** Fires when the browser or Cloudflare closes the HTTP connection, so the Telegram lock is released. */
+/** Fires when the browser or Cloudflare closes the HTTP connection. */
 export function clientAbortSignal(res: ServerResponse): AbortSignal {
   const ac = new AbortController();
   res.on('close', () => {
     if (!res.writableFinished) ac.abort();
   });
   return ac.signal;
-}
-
-/** Wait for the global MTProto lock instead of failing on the first try. */
-async function acquire(token: string, signal?: AbortSignal, waitMs = LOCK_WAIT_MS) {
-  const until = Date.now() + waitMs;
-  while (Date.now() <= until) {
-    if (signal?.aborted) return false;
-    if ((await redis.set(LOCK_KEY, token, 'PX', LOCK_TTL_MS, 'NX')) === 'OK') return true;
-    await sleep(400);
-  }
-  return false;
-}
-
-async function busyError(action = 'دوباره تلاش کنید'): Promise<never> {
-  const ttl = await redis.pttl(LOCK_KEY);
-  const seconds = ttl > 0 ? Math.max(1, Math.ceil(ttl / 1000)) : 20;
-  throw badRequest(
-    `یک نشست تلگرام دیگر روی سرور وصل است (دعوت گروهی، پیام همگانی یا رفرش). حدود ${seconds} ثانیه دیگر ${action}`,
-  );
-}
-
-async function renew(token: string) {
-  await redis.eval(
-    "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end",
-    1,
-    LOCK_KEY,
-    token,
-    String(LOCK_TTL_MS),
-  );
-}
-
-async function release(token: string) {
-  await redis.eval(
-    "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
-    1,
-    LOCK_KEY,
-    token,
-  );
 }
 
 export async function saveChatSnapshot(userId: string, chats: TelegramChat[]) {
@@ -126,6 +82,11 @@ function cancelled() {
   return new AppError(499, 'cancelled', 'درخواست قطع شد');
 }
 
+/** A stuck SOCKS socket must not hold the HTTP response after the chats are already loaded. */
+function closeClient(client: TelegramClient) {
+  return Promise.race([client.disconnect().catch(() => {}), sleep(1_000)]);
+}
+
 /** Rejects with a clear timeout and closes the socket so a dropped panel request does not keep the lock. */
 async function raceDeadline<T>(task: Promise<T>, onLate: () => void): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
@@ -143,7 +104,7 @@ async function raceDeadline<T>(task: Promise<T>, onLate: () => void): Promise<T>
   }
 }
 
-/** Connects the stored MTProto session, runs work, then disconnects. One live login at a time. */
+/** Connects the stored MTProto session, runs work, then disconnects. Other accounts can be connected at the same time. */
 export async function withStoredClient<T>(
   userId: string,
   fn: (client: TelegramClient) => Promise<T>,
@@ -156,12 +117,7 @@ export async function withStoredClient<T>(
     SELECT telegram_mtproto_session FROM users WHERE id = ${userId} AND ${withSession}`;
   if (!user) throw badRequest('این کاربر نشست تلگرام ندارد');
 
-  const token = uuidv7();
   if (signal?.aborted) throw cancelled();
-  if (!(await acquire(token, signal))) {
-    if (signal?.aborted) throw cancelled();
-    await busyError();
-  }
   const client = createClient(user.telegram_mtproto_session, creds.apiId, creds.apiHash, 'fa');
   const drop = () => {
     void client.disconnect().catch(() => {});
@@ -181,13 +137,8 @@ export async function withStoredClient<T>(
     if (error instanceof AppError) throw error;
     explain(error, fallback);
   } finally {
-    try {
-      await client.disconnect();
-    } catch {
-      /* Dead socket. */
-    }
-    await release(token);
     signal?.removeEventListener('abort', drop);
+    await closeClient(client);
   }
   throw new AppError(502, 'telegram', fallback ?? 'ارتباط با تلگرام انجام نشد');
 }
@@ -200,12 +151,7 @@ export async function refreshAccountSnapshot(userId: string, signal?: AbortSigna
     SELECT telegram_mtproto_session, name FROM users WHERE id = ${userId} AND ${withSession}`;
   if (!user) throw badRequest('این کاربر نشست تلگرام ندارد');
 
-  const token = uuidv7();
   if (signal?.aborted) throw cancelled();
-  if (!(await acquire(token, signal))) {
-    if (signal?.aborted) throw cancelled();
-    await busyError('رفرش کنید');
-  }
   const client = createClient(user.telegram_mtproto_session, creds.apiId, creds.apiHash, 'fa');
   const drop = () => {
     void client.disconnect().catch(() => {});
@@ -218,14 +164,19 @@ export async function refreshAccountSnapshot(userId: string, signal?: AbortSigna
         await client.connect();
         const chats = await loadTelegramChats(client);
         await saveChatSnapshot(userId, chats);
-        await renew(token);
-        let contacts = 0;
-        let mutual = 0;
+        const [prev] = await sql<{ count: number; mutual_count: number }[]>`
+          SELECT count, mutual_count FROM tg_contact_snapshots WHERE user_id = ${userId}`;
+        let contacts = prev?.count ?? 0;
+        let mutual = prev?.mutual_count ?? 0;
+        const contactsTask = loadMutualUsers(client);
+        contactsTask.catch(() => {});
         try {
-          const book = await loadMutualUsers(client);
-          await saveContactSnapshot(userId, book.all);
-          contacts = book.contacts;
-          mutual = book.mutualUsers.length;
+          const book = await Promise.race([contactsTask, sleep(12_000).then(() => null)]);
+          if (book) {
+            await saveContactSnapshot(userId, book.all);
+            contacts = book.contacts;
+            mutual = book.mutualUsers.length;
+          }
         } catch (error) {
           if (error instanceof AppError) throw error;
           const code = rpcCode(error) ?? '';
@@ -248,13 +199,8 @@ export async function refreshAccountSnapshot(userId: string, signal?: AbortSigna
     if (error instanceof AppError) throw error;
     explain(error);
   } finally {
-    try {
-      await client.disconnect();
-    } catch {
-      /* Dead socket. */
-    }
-    await release(token);
     signal?.removeEventListener('abort', drop);
+    await closeClient(client);
   }
   throw new AppError(502, 'telegram', 'خواندن چت‌ها از تلگرام انجام نشد');
 }

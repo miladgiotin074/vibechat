@@ -114,11 +114,11 @@ const wallWorker = new Worker<WallJob>(
 );
 wallWorker.on('failed', (job, err) => log.warn({ post: job?.data.postId, err: err.message }, 'wall group job failed'));
 
-/** One session at a time: the account joins, invites, disconnects, and only then the next job starts. */
+/** Many accounts at once. A flood wait on one account does not hold the others. */
 const inviteWorker = new Worker<InviteJob>(
   INVITE_QUEUE_NAME,
   (job) => (job.data.broadcastId ? processMutualBroadcast(job.data.broadcastId) : processGroupInviteRun(job.data.runId!)),
-  { connection: bullConnection(), concurrency: 1 },
+  { connection: bullConnection(), concurrency: 20 },
 );
 inviteWorker.on('failed', (job, err) => log.error({ run: job?.data.runId, err }, 'group invite failed'));
 

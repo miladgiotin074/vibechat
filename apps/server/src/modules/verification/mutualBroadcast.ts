@@ -2,13 +2,10 @@ import { Api, TelegramClient } from 'teleproto';
 import { sql } from '../../lib/db.js';
 import { uuidv7 } from '../../lib/ids.js';
 import { enqueueMutualBroadcast } from '../../lib/queue.js';
-import { redis } from '../../lib/redis.js';
 import { isRecentlyOnline } from './groupInvite.js';
 import { createClient, loadMutualUsers, rpcCode, telegramCredentials } from './telegram.js';
 
 const STALE_AFTER = sql`interval '3 minutes'`;
-const LOCK_KEY = 'tg-invite:one-session';
-const LOCK_TTL_MS = 90_000;
 const DELAY_MS = 4_000;
 
 const SKIP = new Set([
@@ -63,30 +60,6 @@ function recencyScore(user: Api.User): number {
 function displayName(user: Api.User) {
   const name = [user.firstName, user.lastName].filter(Boolean).join(' ').trim();
   return name || (user.username ? `@${user.username}` : user.id.toString());
-}
-
-async function acquire(token: string) {
-  return (await redis.set(LOCK_KEY, token, 'PX', LOCK_TTL_MS, 'NX')) === 'OK';
-}
-
-async function renew(token: string) {
-  const kept = await redis.eval(
-    "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end",
-    1,
-    LOCK_KEY,
-    token,
-    String(LOCK_TTL_MS),
-  );
-  return kept === 1;
-}
-
-async function release(token: string) {
-  await redis.eval(
-    "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
-    1,
-    LOCK_KEY,
-    token,
-  );
 }
 
 async function live(id: string, token: string) {
@@ -202,16 +175,6 @@ export async function requeueStaleBroadcasts() {
 
 export async function processMutualBroadcast(id: string): Promise<void> {
   const token = uuidv7();
-  if (!(await acquire(token))) {
-    const [row] = await sql<{ status: string; not_before: Date | string | null }[]>`
-      SELECT status, not_before FROM tg_mutual_broadcasts WHERE id = ${id}`;
-    if (row && (row.status === 'queued' || row.status === 'running')) {
-      const wait = row.not_before ? Math.max(Date.parse(String(row.not_before)) - Date.now(), 15_000) : 15_000;
-      await enqueueMutualBroadcast(id, wait);
-    }
-    return;
-  }
-
   const claimed = await sql<{
     id: string;
     user_id: string;
@@ -227,12 +190,10 @@ export async function processMutualBroadcast(id: string): Promise<void> {
     RETURNING id, user_id, body, include_non_mutual`;
   const job = claimed[0];
   if (!job) {
-    await release(token);
     return;
   }
 
-  try {
-    const [user] = await sql<{ telegram_mtproto_session: string | null }[]>`
+  const [user] = await sql<{ telegram_mtproto_session: string | null }[]>`
       SELECT telegram_mtproto_session FROM users WHERE id = ${job.user_id}`;
     const session = user?.telegram_mtproto_session?.trim() ?? '';
     if (!session) {
@@ -291,12 +252,12 @@ export async function processMutualBroadcast(id: string): Promise<void> {
         const name = displayName(user);
         if (user.accessHash == null) {
           await record(id, [{ tgId, name, outcome: 'failed', detail: 'NO_ACCESS_HASH' }]);
-          if (!(await touch(id, token)) || !(await renew(token))) return;
+          if (!(await touch(id, token))) return;
           continue;
         }
         const step = await sendOne(client, user, job.body);
         await record(id, [{ tgId, name, outcome: step.outcome, detail: step.detail }]);
-        if (!(await touch(id, token)) || !(await renew(token))) return;
+        if (!(await touch(id, token))) return;
         if (step.halt?.kind === 'flood') {
           await pauseForLimit(id, token, step.halt.seconds);
           return;
@@ -323,9 +284,6 @@ export async function processMutualBroadcast(id: string): Promise<void> {
         /* Dead socket. */
       }
     }
-  } finally {
-    await release(token);
-  }
 }
 
 async function sendOne(
