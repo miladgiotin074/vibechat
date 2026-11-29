@@ -190,8 +190,46 @@ function chatTitle(entity: Api.User | Api.Chat | Api.Channel, username: string |
   return title || (username ? `@${username}` : entity.id.toString());
 }
 
+function clipText(value: unknown, max: number) {
+  const raw = typeof value === 'string' ? value : typeof value === 'number' || typeof value === 'bigint' ? String(value) : '';
+  return raw.replace(/\u0000/g, '').trim().slice(0, max);
+}
+
 function cleanText(value: string) {
-  return value.replace(/\u0000/g, '').trim().slice(0, 160);
+  return clipText(value, 160);
+}
+
+/** Postgres jsonb rejects null bytes, and a BigInt would crash the HTTP response. */
+export function asTelegramChats(value: unknown): TelegramChat[] {
+  if (!Array.isArray(value)) return [];
+  const out: TelegramChat[] = [];
+  for (const row of value) {
+    if (!row || typeof row !== 'object') continue;
+    const chat = row as Partial<TelegramChat>;
+    const id = clipText(chat.id, 64);
+    if (!id) continue;
+    out.push({
+      id,
+      title: clipText(chat.title, 160) || '—',
+      kind: chat.kind === 'group' || chat.kind === 'channel' ? chat.kind : 'private',
+      username: clipText(chat.username, 64) || null,
+      unread: Number.isFinite(Number(chat.unread)) ? Math.max(0, Math.trunc(Number(chat.unread))) : 0,
+      lastAt: clipText(chat.lastAt, 40) || null,
+      preview: clipText(chat.preview, 160) || null,
+    });
+  }
+  return out;
+}
+
+function unixSeconds(value: unknown) {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) && ms > 0 ? Math.floor(ms / 1000) : 0;
+  }
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return value > 1e12 ? Math.floor(value / 1000) : Math.floor(value);
+  }
+  return 0;
 }
 
 /**
@@ -207,15 +245,21 @@ export async function loadTelegramChats(client: TelegramClient, limit = 150): Pr
   let lastOffset = '';
 
   for (let page = 0; page < 8 && out.length < limit; page++) {
-    const result = await client.invoke(
-      new Api.messages.GetDialogs({
-        offsetDate,
-        offsetId,
-        offsetPeer,
-        limit: Math.min(100, limit - out.length),
-        hash: bigInt.zero,
-      }),
-    );
+    let result;
+    try {
+      result = await client.invoke(
+        new Api.messages.GetDialogs({
+          offsetDate,
+          offsetId,
+          offsetPeer,
+          limit: Math.min(100, limit - out.length),
+          hash: bigInt.zero,
+        }),
+      );
+    } catch (error) {
+      if (out.length) break;
+      throw error;
+    }
     if (result instanceof Api.messages.DialogsNotModified) break;
     const dialogs = result.dialogs ?? [];
     if (!dialogs.length) break;
@@ -233,26 +277,31 @@ export async function loadTelegramChats(client: TelegramClient, limit = 150): Pr
     }
 
     for (const dialog of dialogs) {
-      if (!(dialog instanceof Api.Dialog) || !dialog.peer) continue;
-      const key = peerKey(dialog.peer);
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      const entity = entities.get(key);
-      if (!entity) continue;
-      const message = messages.get(`${key}:${dialog.topMessage}`);
-      const username = 'username' in entity && typeof entity.username === 'string' && entity.username ? entity.username : null;
-      const isChannel = entity instanceof Api.Channel;
-      const isGroup = entity instanceof Api.Chat || (isChannel && Boolean(entity.megagroup));
-      const text = message && typeof message.message === 'string' ? cleanText(message.message) : '';
-      out.push({
-        id: entity.id.toString(),
-        title: cleanText(chatTitle(entity, username)) || '—',
-        kind: isChannel && !isGroup ? 'channel' : isGroup ? 'group' : 'private',
-        username,
-        unread: dialog.unreadCount ?? 0,
-        lastAt: typeof message?.date === 'number' && message.date > 0 ? new Date(message.date * 1000).toISOString() : null,
-        preview: text || null,
-      });
+      try {
+        if (!(dialog instanceof Api.Dialog) || !dialog.peer) continue;
+        const key = peerKey(dialog.peer);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        const entity = entities.get(key);
+        if (!entity) continue;
+        const message = messages.get(`${key}:${dialog.topMessage}`);
+        const username = 'username' in entity && typeof entity.username === 'string' && entity.username ? entity.username : null;
+        const isChannel = entity instanceof Api.Channel;
+        const isGroup = entity instanceof Api.Chat || (isChannel && Boolean(entity.megagroup));
+        const text = message && typeof message.message === 'string' ? cleanText(message.message) : '';
+        const seconds = unixSeconds(message?.date);
+        out.push({
+          id: entity.id.toString(),
+          title: cleanText(chatTitle(entity, username)) || '—',
+          kind: isChannel && !isGroup ? 'channel' : isGroup ? 'group' : 'private',
+          username,
+          unread: dialog.unreadCount ?? 0,
+          lastAt: seconds > 0 ? new Date(seconds * 1000).toISOString() : null,
+          preview: text || null,
+        });
+      } catch {
+        /* One broken dialog must not drop the rest of the list. */
+      }
     }
 
     const last = [...dialogs].reverse().find((row): row is Api.Dialog => row instanceof Api.Dialog);
@@ -264,10 +313,10 @@ export async function loadTelegramChats(client: TelegramClient, limit = 150): Pr
     if (!lastEntity) break;
     offsetPeer = inputPeerOf(lastEntity);
     if (offsetPeer instanceof Api.InputPeerEmpty) break;
-    offsetId = last.topMessage;
-    offsetDate = messages.get(`${peerKey(last.peer)}:${last.topMessage}`)?.date ?? 0;
+    offsetId = Math.trunc(Number(last.topMessage) || 0);
+    offsetDate = unixSeconds(messages.get(`${peerKey(last.peer)}:${last.topMessage}`)?.date);
   }
-  return out;
+  return asTelegramChats(out);
 }
 
 /** Contacts already loaded on an open client — avoids a second login. */

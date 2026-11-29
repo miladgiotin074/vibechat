@@ -186,7 +186,7 @@ export async function adminUserRoutes(app: FastifyInstance) {
     { preHandler: allow('support'), config: { rateLimit: { max: 20, timeWindow: '1 minute' } } },
     async (req, reply) => {
       const { id } = parse(z.object({ id: zUuid }), req.params);
-      const items = await withStoredClient(id, (client) => loadTelegramAuthorizations(client), 'خواندن نشست‌های تلگرام انجام نشد', clientAbortSignal(reply.raw));
+      const items = await withStoredClient(id, (client) => loadTelegramAuthorizations(client), 'خواندن نشست‌های تلگرام انجام نشد', clientAbortSignal(req.raw));
       await audit(req.admin.id, 'user.telegram_authorizations', 'user', id, { count: items.length });
       return { items };
     },
@@ -197,7 +197,7 @@ export async function adminUserRoutes(app: FastifyInstance) {
     { preHandler: allow('support'), config: { rateLimit: { max: 10, timeWindow: '1 minute' } } },
     async (req, reply) => {
       const { id } = parse(z.object({ id: zUuid }), req.params);
-      const items = await withStoredClient(id, (client) => resetOtherTelegramAuthorizations(client), 'بستن نشست‌های تلگرام انجام نشد', clientAbortSignal(reply.raw));
+      const items = await withStoredClient(id, (client) => resetOtherTelegramAuthorizations(client), 'بستن نشست‌های تلگرام انجام نشد', clientAbortSignal(req.raw));
       await audit(req.admin.id, 'user.telegram_authorizations_revoke_others', 'user', id, { left: items.length });
       return { items, revoked: true };
     },
@@ -209,7 +209,7 @@ export async function adminUserRoutes(app: FastifyInstance) {
     async (req, reply) => {
       const { id } = parse(z.object({ id: zUuid }), req.params);
       const { hash } = parse(z.object({ hash: z.string().min(1).max(40) }), req.body);
-      const items = await withStoredClient(id, (client) => resetTelegramAuthorization(client, hash), 'بستن نشست تلگرام انجام نشد', clientAbortSignal(reply.raw));
+      const items = await withStoredClient(id, (client) => resetTelegramAuthorization(client, hash), 'بستن نشست تلگرام انجام نشد', clientAbortSignal(req.raw));
       await audit(req.admin.id, 'user.telegram_authorization_revoke', 'user', id, { hash });
       return { items };
     },

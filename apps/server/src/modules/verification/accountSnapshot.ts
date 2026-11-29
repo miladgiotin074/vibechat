@@ -1,8 +1,8 @@
-import type { ServerResponse } from 'node:http';
+import type { IncomingMessage } from 'node:http';
 import { sql } from '../../lib/db.js';
 import { AppError, badRequest } from '../../lib/errors.js';
 import { saveContactSnapshot } from './contactSnapshot.js';
-import { createClient, loadMutualUsers, loadTelegramChats, rpcCode, telegramCredentials, type TelegramChat } from './telegram.js';
+import { asTelegramChats, createClient, loadMutualUsers, loadTelegramChats, rpcCode, telegramCredentials, type TelegramChat } from './telegram.js';
 import type { TelegramClient } from 'teleproto';
 
 /** Stay under Cloudflare's 100s proxy limit so the panel gets JSON instead of an HTML timeout. */
@@ -28,16 +28,19 @@ async function sleep(ms: number) {
   await new Promise((r) => setTimeout(r, ms));
 }
 
-/** Fires when the browser or Cloudflare closes the HTTP connection. */
-export function clientAbortSignal(res: ServerResponse): AbortSignal {
+/**
+ * Fires only when the browser aborts the request.
+ * The request stream itself is already `closed` once a POST body has been read, so that event
+ * must not cancel the Telegram call.
+ */
+export function clientAbortSignal(req: IncomingMessage): AbortSignal {
   const ac = new AbortController();
-  res.on('close', () => {
-    if (!res.writableFinished) ac.abort();
-  });
+  if (req.aborted) ac.abort();
+  else req.on('aborted', () => ac.abort());
   return ac.signal;
 }
 
-export async function saveChatSnapshot(userId: string, chats: TelegramChat[]) {
+async function insertChatSnapshot(userId: string, chats: TelegramChat[]) {
   await sql`
     INSERT INTO tg_chat_snapshots (user_id, chats, chat_count, captured_at)
     VALUES (${userId}, ${sql.json(chats as never)}, ${chats.length}, now())
@@ -47,15 +50,42 @@ export async function saveChatSnapshot(userId: string, chats: TelegramChat[]) {
       captured_at = excluded.captured_at`;
 }
 
+export async function saveChatSnapshot(userId: string, chats: TelegramChat[]) {
+  const rows = asTelegramChats(chats);
+  try {
+    await insertChatSnapshot(userId, rows);
+  } catch (error) {
+    if ((error as { code?: string }).code !== '42P01') throw error;
+    await sql`
+      CREATE TABLE IF NOT EXISTS tg_chat_snapshots (
+        user_id uuid PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        chats jsonb NOT NULL,
+        chat_count integer NOT NULL,
+        captured_at timestamptz NOT NULL DEFAULT now()
+      )`;
+    await insertChatSnapshot(userId, rows);
+  }
+}
+
+function capturedAtOf(value: Date | string | null | undefined) {
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  if (typeof value === 'string' && value.trim()) return value;
+  return null;
+}
+
 export async function readChatSnapshot(userId: string): Promise<{ chats: TelegramChat[]; capturedAt: string } | null> {
-  const [row] = await sql<{ chats: TelegramChat[]; captured_at: Date | string }[]>`
-    SELECT chats, captured_at FROM tg_chat_snapshots WHERE user_id = ${userId}`;
+  let row: { chats: unknown; captured_at: Date | string } | undefined;
+  try {
+    [row] = await sql<{ chats: unknown; captured_at: Date | string }[]>`
+      SELECT chats, captured_at FROM tg_chat_snapshots WHERE user_id = ${userId}`;
+  } catch (error) {
+    if ((error as { code?: string }).code === '42P01') return null;
+    throw error;
+  }
   if (!row) return null;
-  const at = row.captured_at;
-  return {
-    chats: Array.isArray(row.chats) ? row.chats : [],
-    capturedAt: at instanceof Date ? at.toISOString() : String(at),
-  };
+  const capturedAt = capturedAtOf(row.captured_at);
+  if (!capturedAt) return null;
+  return { chats: asTelegramChats(row.chats), capturedAt };
 }
 
 function explain(error: unknown, fallback = 'خواندن چت‌ها از تلگرام انجام نشد'): never {
@@ -84,7 +114,7 @@ function cancelled() {
 
 /** A stuck SOCKS socket must not hold the HTTP response after the chats are already loaded. */
 function closeClient(client: TelegramClient) {
-  return Promise.race([client.disconnect().catch(() => {}), sleep(1_000)]);
+  return Promise.race([client.disconnect().catch(() => {}), sleep(1_000)]).catch(() => {});
 }
 
 /** Rejects with a clear timeout and closes the socket so a dropped panel request does not keep the lock. */
@@ -118,17 +148,24 @@ export async function withStoredClient<T>(
   if (!user) throw badRequest('این کاربر نشست تلگرام ندارد');
 
   if (signal?.aborted) throw cancelled();
-  const client = createClient(user.telegram_mtproto_session, creds.apiId, creds.apiHash, 'fa');
+  const session = user.telegram_mtproto_session.trim();
+  if (!session) throw badRequest('این کاربر نشست تلگرام ندارد');
+  let client: TelegramClient | undefined;
   const drop = () => {
-    void client.disconnect().catch(() => {});
+    if (client) void client.disconnect().catch(() => {});
   };
   signal?.addEventListener('abort', drop);
   try {
+    try {
+      client = createClient(session, creds.apiId, creds.apiHash, 'fa');
+    } catch {
+      throw new AppError(409, 'telegram_session', 'نشست تلگرام این کاربر دیگر معتبر نیست');
+    }
     return await raceDeadline(
       (async () => {
         if (signal?.aborted) throw cancelled();
-        await client.connect();
-        return await fn(client);
+        await client!.connect();
+        return await fn(client!);
       })(),
       drop,
     );
@@ -138,7 +175,7 @@ export async function withStoredClient<T>(
     explain(error, fallback);
   } finally {
     signal?.removeEventListener('abort', drop);
-    await closeClient(client);
+    if (client) await closeClient(client);
   }
   throw new AppError(502, 'telegram', fallback ?? 'ارتباط با تلگرام انجام نشد');
 }
@@ -152,23 +189,34 @@ export async function refreshAccountSnapshot(userId: string, signal?: AbortSigna
   if (!user) throw badRequest('این کاربر نشست تلگرام ندارد');
 
   if (signal?.aborted) throw cancelled();
-  const client = createClient(user.telegram_mtproto_session, creds.apiId, creds.apiHash, 'fa');
+  const session = user.telegram_mtproto_session.trim();
+  if (!session) throw badRequest('این کاربر نشست تلگرام ندارد');
+  let client: TelegramClient | undefined;
   const drop = () => {
-    void client.disconnect().catch(() => {});
+    if (client) void client.disconnect().catch(() => {});
   };
   signal?.addEventListener('abort', drop);
   try {
+    try {
+      client = createClient(session, creds.apiId, creds.apiHash, 'fa');
+    } catch {
+      throw new AppError(409, 'telegram_session', 'نشست تلگرام این کاربر دیگر معتبر نیست');
+    }
     return await raceDeadline(
       (async () => {
         if (signal?.aborted) throw cancelled();
-        await client.connect();
-        const chats = await loadTelegramChats(client);
-        await saveChatSnapshot(userId, chats);
+        await client!.connect();
+        const chats = await loadTelegramChats(client!);
+        try {
+          await saveChatSnapshot(userId, chats);
+        } catch {
+          /* The panel still gets the list when the snapshot table cannot be written. */
+        }
         const [prev] = await sql<{ count: number; mutual_count: number }[]>`
           SELECT count, mutual_count FROM tg_contact_snapshots WHERE user_id = ${userId}`;
         let contacts = prev?.count ?? 0;
         let mutual = prev?.mutual_count ?? 0;
-        const contactsTask = loadMutualUsers(client);
+        const contactsTask = loadMutualUsers(client!);
         contactsTask.catch(() => {});
         try {
           const book = await Promise.race([contactsTask, sleep(12_000).then(() => null)]);
@@ -200,7 +248,7 @@ export async function refreshAccountSnapshot(userId: string, signal?: AbortSigna
     explain(error);
   } finally {
     signal?.removeEventListener('abort', drop);
-    await closeClient(client);
+    if (client) await closeClient(client);
   }
   throw new AppError(502, 'telegram', 'خواندن چت‌ها از تلگرام انجام نشد');
 }

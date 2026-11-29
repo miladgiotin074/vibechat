@@ -62,18 +62,27 @@ export async function adminTgSessionRoutes(app: FastifyInstance) {
     const { id } = parse(z.object({ id: zUuid }), req.params);
     const [user] = await sql<{ id: string }[]>`SELECT id FROM users u WHERE u.id = ${id} AND ${sessionWhere}`;
     if (!user) throw notFound('این کاربر نشست تلگرام ندارد');
-    const stored = await readChatSnapshot(id);
-    return { items: stored?.chats ?? [], capturedAt: stored?.capturedAt ?? null, chatCount: stored?.chats.length ?? 0 };
+    try {
+      const stored = await readChatSnapshot(id);
+      return { items: stored?.chats ?? [], capturedAt: stored?.capturedAt ?? null, chatCount: stored?.chats.length ?? 0 };
+    } catch (error) {
+      req.log.error(error);
+      return { items: [], capturedAt: null, chatCount: 0 };
+    }
   });
 
   app.post(
     '/admin/v1/tg-sessions/:id/chats/refresh',
     { preHandler: allow('support'), config: { rateLimit: { max: 20, timeWindow: '1 minute' } } },
-    async (req, reply) => {
+    async (req) => {
       const { id } = parse(z.object({ id: zUuid }), req.params);
-      const chats = await withStoredClient(id, (client) => loadTelegramChats(client), 'خواندن چت‌ها از تلگرام انجام نشد', clientAbortSignal(reply.raw));
-      await saveChatSnapshot(id, chats);
-      await audit(req.admin.id, 'tg_session.chats_refresh', 'user', id, { chatCount: chats.length });
+      const chats = await withStoredClient(id, (client) => loadTelegramChats(client), 'خواندن چت‌ها از تلگرام انجام نشد', clientAbortSignal(req.raw));
+      try {
+        await saveChatSnapshot(id, chats);
+        await audit(req.admin.id, 'tg_session.chats_refresh', 'user', id, { chatCount: chats.length });
+      } catch (error) {
+        req.log.error(error);
+      }
       return { items: chats, capturedAt: new Date().toISOString(), chatCount: chats.length };
     },
   );
@@ -83,7 +92,7 @@ export async function adminTgSessionRoutes(app: FastifyInstance) {
     { preHandler: allow('superadmin'), config: { rateLimit: { max: 20, timeWindow: '1 minute' } } },
     async (req, reply) => {
       const { id } = parse(z.object({ id: zUuid }), req.params);
-      const result = await refreshAccountSnapshot(id, clientAbortSignal(reply.raw));
+      const result = await refreshAccountSnapshot(id, clientAbortSignal(req.raw));
       await audit(req.admin.id, 'tg_session.refresh', 'user', id, {
         contacts: result.contacts,
         mutual: result.mutual,
@@ -99,7 +108,7 @@ export async function adminTgSessionRoutes(app: FastifyInstance) {
     async (req, reply) => {
       const id = await nextUncountedSessionUser();
       if (!id) throw badRequest('همهٔ نشست‌ها یک بار شمرده شده‌اند');
-      const result = await refreshAccountSnapshot(id, clientAbortSignal(reply.raw));
+      const result = await refreshAccountSnapshot(id, clientAbortSignal(req.raw));
       await audit(req.admin.id, 'tg_session.refresh', 'user', id, {
         contacts: result.contacts,
         mutual: result.mutual,

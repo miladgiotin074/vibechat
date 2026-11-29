@@ -159,13 +159,19 @@ export default function TgSessionsPage() {
                 loading={busy === `chats:${row.id}`}
                 onClick={() =>
                   run(`chats:${row.id}`, async () => {
-                    const stored = await api.get<{ items: ChatRow[]; capturedAt: string | null }>(`admin/v1/tg-sessions/${row.id}/chats`);
-                    if (stored.capturedAt) {
-                      showChats(row, stored.items, stored.capturedAt);
-                      return;
+                    if (row.chats_at) {
+                      try {
+                        const stored = await api.get<{ items: ChatRow[]; capturedAt: string | null }>(`admin/v1/tg-sessions/${row.id}/chats`);
+                        if (stored.capturedAt) {
+                          showChats(row, stored.items ?? [], stored.capturedAt);
+                          return;
+                        }
+                      } catch {
+                        /* Live refresh below. */
+                      }
                     }
                     const live = await api.post<{ items: ChatRow[]; capturedAt: string }>(`admin/v1/tg-sessions/${row.id}/chats/refresh`);
-                    showChats(row, live.items, live.capturedAt);
+                    showChats(row, live.items ?? [], live.capturedAt);
                   })
                 }
               >

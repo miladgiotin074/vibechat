@@ -156,21 +156,32 @@ export default function UserDetailPage() {
   if (nextBroadcastLive !== broadcastLive) setBroadcastLive(nextBroadcastLive);
 
   async function loadChats(refresh: boolean) {
-    await act(refresh ? 'tg-chats-refresh' : 'tg-chats', async () => {
+    setBusy(refresh ? 'tg-chats-refresh' : 'tg-chats');
+    setActionError(null);
+    setNotice(null);
+    try {
       if (!refresh) {
-        const stored = await api.get<{ items: TelegramChat[]; capturedAt: string | null }>(`admin/v1/tg-sessions/${id}/chats`);
-        if (stored.capturedAt) {
-          setTgChats(stored.items);
-          setTgChatsAt(stored.capturedAt);
-          setChatsOpen(true);
-          return;
+        try {
+          const stored = await api.get<{ items: TelegramChat[]; capturedAt: string | null }>(`admin/v1/tg-sessions/${id}/chats`);
+          if (stored.capturedAt) {
+            setTgChats(stored.items ?? []);
+            setTgChatsAt(stored.capturedAt);
+            setChatsOpen(true);
+            return;
+          }
+        } catch {
+          /* A missing snapshot must not block a live read. */
         }
       }
       const live = await api.post<{ items: TelegramChat[]; capturedAt: string }>(`admin/v1/tg-sessions/${id}/chats/refresh`);
-      setTgChats(live.items);
+      setTgChats(live.items ?? []);
       setTgChatsAt(live.capturedAt);
       setChatsOpen(true);
-    });
+    } catch (e) {
+      setActionError(e);
+    } finally {
+      setBusy(null);
+    }
   }
 
   async function act(key: string, fn: () => Promise<unknown>) {
