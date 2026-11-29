@@ -1,6 +1,6 @@
 'use client';
 
-import { ArrowRight, Ban, Download, EyeOff, KeyRound, LogOut, RotateCcw, Search, Send, ShieldCheck, Trash2, Undo2 } from 'lucide-react';
+import { ArrowRight, Ban, Download, EyeOff, KeyRound, LogOut, MessagesSquare, RotateCcw, Search, Send, ShieldCheck, Trash2, Undo2 } from 'lucide-react';
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
 import { useState } from 'react';
@@ -96,6 +96,19 @@ interface BroadcastRow {
   finished_at: string | null;
 }
 
+interface TelegramChat {
+  id: string;
+  title: string;
+  kind: 'private' | 'group' | 'channel';
+  username: string | null;
+  unread: number;
+  lastAt: string | null;
+  preview: string | null;
+}
+
+const CHAT_KIND = { private: 'خصوصی', group: 'گروه', channel: 'کانال' } as const;
+const CHAT_TONE = { private: 'info', group: 'violet', channel: 'ok' } as const;
+
 interface TelegramAuth {
   hash: string;
   current: boolean;
@@ -130,6 +143,9 @@ export default function UserDetailPage() {
   const [imaging, setImaging] = useState(false);
   const [imageNote, setImageNote] = useState<string | null>(null);
   const [tgAuths, setTgAuths] = useState<TelegramAuth[] | null>(null);
+  const [tgChats, setTgChats] = useState<TelegramChat[] | null>(null);
+  const [tgChatsAt, setTgChatsAt] = useState<string | null>(null);
+  const [chatsOpen, setChatsOpen] = useState(false);
   const [broadcastBody, setBroadcastBody] = useState('');
   const [broadcastNonMutual, setBroadcastNonMutual] = useState(false);
   const [broadcastLive, setBroadcastLive] = useState(false);
@@ -138,6 +154,24 @@ export default function UserDetailPage() {
   });
   const nextBroadcastLive = (broadcasts?.items ?? []).some((b) => b.status === 'queued' || b.status === 'running');
   if (nextBroadcastLive !== broadcastLive) setBroadcastLive(nextBroadcastLive);
+
+  async function loadChats(refresh: boolean) {
+    await act(refresh ? 'tg-chats-refresh' : 'tg-chats', async () => {
+      if (!refresh) {
+        const stored = await api.get<{ items: TelegramChat[]; capturedAt: string | null }>(`admin/v1/tg-sessions/${id}/chats`);
+        if (stored.capturedAt) {
+          setTgChats(stored.items);
+          setTgChatsAt(stored.capturedAt);
+          setChatsOpen(true);
+          return;
+        }
+      }
+      const live = await api.post<{ items: TelegramChat[]; capturedAt: string }>(`admin/v1/tg-sessions/${id}/chats/refresh`);
+      setTgChats(live.items);
+      setTgChatsAt(live.capturedAt);
+      setChatsOpen(true);
+    });
+  }
 
   async function act(key: string, fn: () => Promise<unknown>) {
     setBusy(key);
@@ -464,6 +498,9 @@ export default function UserDetailPage() {
                   >
                     نشست‌های تلگرام
                   </Button>
+                  <Button loading={busy === 'tg-chats' || busy === 'tg-chats-refresh'} onClick={() => loadChats(false)}>
+                    <MessagesSquare className="size-4" /> چت‌ها
+                  </Button>
                   {tgAuths && tgAuths.some((a) => !a.current) && (
                     <Button
                       variant="danger"
@@ -678,6 +715,38 @@ export default function UserDetailPage() {
           </Card>
         </div>
       </div>
+
+      <Modal open={chatsOpen} onClose={() => setChatsOpen(false)} title={`چت‌های تلگرام (${fmtNum(tgChats?.length ?? 0)})`} wide>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+          <span className="text-xs text-muted">{tgChatsAt ? `آخرین دریافت: ${fmtDateTime(tgChatsAt)}` : 'هنوز چتی گرفته نشده'}</span>
+          <Button size="sm" variant="soft" loading={busy === 'tg-chats-refresh'} onClick={() => loadChats(true)}>
+            <RotateCcw className="size-4" /> رفرش از تلگرام
+          </Button>
+        </div>
+        <ErrorBox error={actionError} />
+        {!tgChats?.length ? (
+          <div className="py-8 text-center text-sm text-muted">چتی ذخیره نشده است</div>
+        ) : (
+          <div className="max-h-[28rem] divide-y divide-line/60 overflow-y-auto">
+            {tgChats.map((chat) => (
+              <div key={chat.id} className="py-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium">{chat.title}</span>
+                  <Badge tone={CHAT_TONE[chat.kind]}>{CHAT_KIND[chat.kind]}</Badge>
+                  {chat.unread > 0 && <Badge tone="warn">{fmtNum(chat.unread)} نخوانده</Badge>}
+                  {chat.username && (
+                    <span className="text-xs text-faint" dir="ltr">
+                      @{chat.username}
+                    </span>
+                  )}
+                </div>
+                {chat.preview && <p className="mt-1 line-clamp-2 text-sm text-muted">{chat.preview}</p>}
+                {chat.lastAt && <div className="mt-1 text-xs text-faint">{fmtDateTime(chat.lastAt)}</div>}
+              </div>
+            ))}
+          </div>
+        )}
+      </Modal>
 
       <Modal open={listOpen} onClose={() => setListOpen(false)} title={`مخاطبین تلگرام (${fmtNum(tgList.length)})`} wide>
         {tgList.length ? (

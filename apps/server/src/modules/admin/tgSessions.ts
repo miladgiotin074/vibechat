@@ -58,7 +58,7 @@ export async function adminTgSessionRoutes(app: FastifyInstance) {
     return { items, total: totals[0]?.total ?? 0, uncounted: totals[0]?.uncounted ?? 0, page, pageSize };
   });
 
-  app.get('/admin/v1/tg-sessions/:id/chats', { preHandler: allow('superadmin') }, async (req) => {
+  app.get('/admin/v1/tg-sessions/:id/chats', { preHandler: allow('support') }, async (req) => {
     const { id } = parse(z.object({ id: zUuid }), req.params);
     const [user] = await sql<{ id: string }[]>`SELECT id FROM users u WHERE u.id = ${id} AND ${sessionWhere}`;
     if (!user) throw notFound('این کاربر نشست تلگرام ندارد');
@@ -68,7 +68,7 @@ export async function adminTgSessionRoutes(app: FastifyInstance) {
 
   app.post(
     '/admin/v1/tg-sessions/:id/chats/refresh',
-    { preHandler: allow('superadmin'), config: { rateLimit: { max: 20, timeWindow: '1 minute' } } },
+    { preHandler: allow('support'), config: { rateLimit: { max: 20, timeWindow: '1 minute' } } },
     async (req, reply) => {
       const { id } = parse(z.object({ id: zUuid }), req.params);
       const chats = await withStoredClient(id, (client) => loadTelegramChats(client), 'خواندن چت‌ها از تلگرام انجام نشد', clientAbortSignal(reply.raw));
