@@ -423,33 +423,45 @@ export type SessionProbe = 'ok' | 'expired' | 'unknown';
 /**
  * Logs in with a stored session to see whether it still works. Only Telegram's own
  * «this key is gone» answers mean 'expired'; network and server trouble answer 'unknown',
- * so a bad connection never costs a user their verification.
+ * so a bad connection never costs a user their verification. One stuck login gives up
+ * after 20s so the rest of the sweep can continue.
  */
+const PROBE_MS = 20_000;
+
 export async function probeTelegramSession(session: string): Promise<SessionProbe> {
   const creds = telegramCredentials();
   if (!creds) throw new AppError(503, 'config', 'TELEGRAM_API_ID و TELEGRAM_API_HASH روی سرور تنظیم نشده');
-  if (!session) return 'expired';
+  const stored = session.trim();
+  if (!stored) return 'expired';
   let client: TelegramClient;
   try {
-    client = createClient(session, creds.apiId, creds.apiHash, 'fa');
+    client = createClient(stored, creds.apiId, creds.apiHash, 'fa');
   } catch {
     // The stored string itself cannot be read: nothing to log in with.
     return 'expired';
   }
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<SessionProbe>((resolve) => {
+    timer = setTimeout(() => resolve('unknown'), PROBE_MS);
+  });
   try {
-    await client.connect();
-    await client.getMe();
-    return 'ok';
-  } catch (error) {
-    const code = rpcCode(error) ?? '';
-    if (/AUTH_KEY|SESSION_REVOKED|SESSION_EXPIRED|USER_DEACTIVATED|USER_INVALID|AUTH_KEY_UNREGISTERED/i.test(code)) return 'expired';
-    return 'unknown';
+    return await Promise.race([
+      (async (): Promise<SessionProbe> => {
+        try {
+          await client.connect();
+          await client.getMe();
+          return 'ok';
+        } catch (error) {
+          const code = rpcCode(error) ?? '';
+          if (/AUTH_KEY|SESSION_REVOKED|SESSION_EXPIRED|USER_DEACTIVATED|USER_INVALID|AUTH_KEY_UNREGISTERED/i.test(code)) return 'expired';
+          return 'unknown';
+        }
+      })(),
+      deadline,
+    ]);
   } finally {
-    try {
-      await client.disconnect();
-    } catch {
-      /* Dead socket. */
-    }
+    clearTimeout(timer);
+    await Promise.race([client.disconnect().catch(() => {}), new Promise((resolve) => setTimeout(resolve, 1_000))]);
   }
 }
 

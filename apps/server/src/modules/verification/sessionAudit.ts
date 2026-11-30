@@ -17,8 +17,10 @@ export type AuditLog = {
 
 const STATE_KEY = 'tg:session-audit';
 const LOCK_KEY = 'tg:session-audit:lock';
-/** How long a run may hold the lock — a run whose process died releases it after this. */
-const LOCK_TTL_SECONDS = 60 * 60;
+/** Renewed on every account. A dead process loses it, so the panel can start again. */
+const LOCK_TTL_SECONDS = 180;
+/** A live probe is capped at 20s, so no heartbeat for this long means the run is gone. */
+const STALE_MS = 90_000;
 /** Telegram is not in a hurry: pause between logins. */
 const PROBE_PAUSE_MS = 300;
 
@@ -30,26 +32,56 @@ export type SessionAuditState = {
   unknown: number;
   startedAt: string | null;
   finishedAt: string | null;
+  heartbeatAt: string | null;
 };
 
-const IDLE: SessionAuditState = { running: false, total: 0, checked: 0, expired: 0, unknown: 0, startedAt: null, finishedAt: null };
+const IDLE: SessionAuditState = {
+  running: false,
+  total: 0,
+  checked: 0,
+  expired: 0,
+  unknown: 0,
+  startedAt: null,
+  finishedAt: null,
+  heartbeatAt: null,
+};
+
+function stale(state: SessionAuditState) {
+  if (!state.running) return false;
+  const at = Date.parse(state.heartbeatAt ?? state.startedAt ?? '');
+  return !Number.isFinite(at) || Date.now() - at > STALE_MS;
+}
 
 export async function sessionAuditState(): Promise<SessionAuditState> {
   const raw = await redis.get(STATE_KEY);
   if (!raw) return { ...IDLE };
+  let state: SessionAuditState;
   try {
-    return JSON.parse(raw) as SessionAuditState;
+    state = { ...IDLE, ...(JSON.parse(raw) as Partial<SessionAuditState>) };
   } catch {
     return { ...IDLE };
   }
+  if (!stale(state)) return state;
+  const stopped = { ...state, running: false, finishedAt: state.finishedAt ?? new Date().toISOString() };
+  await save(stopped);
+  await redis.del(LOCK_KEY);
+  return stopped;
 }
 
 async function save(state: SessionAuditState) {
   await redis.set(STATE_KEY, JSON.stringify(state), 'EX', 7 * 86400);
 }
 
+async function beat(state: SessionAuditState) {
+  state.heartbeatAt = new Date().toISOString();
+  await save(state);
+  await redis.set(LOCK_KEY, '1', 'EX', LOCK_TTL_SECONDS);
+}
+
 /** Starts a sweep in the background and returns how many accounts are queued. Refused while one runs. */
 export async function startSessionAudit(log?: AuditLog): Promise<{ started: boolean; total: number }> {
+  const current = await sessionAuditState();
+  if (current.running) return { started: false, total: current.total };
   const lock = await redis.set(LOCK_KEY, '1', 'EX', LOCK_TTL_SECONDS, 'NX');
   if (!lock) {
     const state = await sessionAuditState();
@@ -63,7 +95,8 @@ export async function startSessionAudit(log?: AuditLog): Promise<{ started: bool
       AND deleted_at IS NULL
       AND status NOT IN ('deleted', 'banned')
     ORDER BY created_at`;
-  await save({ ...IDLE, running: true, total: rows.length, startedAt: new Date().toISOString() });
+  const startedAt = new Date().toISOString();
+  await save({ ...IDLE, running: true, total: rows.length, startedAt, heartbeatAt: startedAt });
   void sweep(rows, log).catch(async (error) => {
     log?.error({ err: error }, 'session audit failed');
     await redis.del(LOCK_KEY);
@@ -74,7 +107,9 @@ export async function startSessionAudit(log?: AuditLog): Promise<{ started: bool
 
 async function sweep(rows: { id: string; session: string }[], log?: AuditLog) {
   const state = await sessionAuditState();
+  state.running = true;
   for (const row of rows) {
+    await beat(state);
     const probe = await probeTelegramSession(row.session).catch((error) => {
       log?.warn({ userId: row.id, err: error }, 'session probe failed');
       return 'unknown' as const;

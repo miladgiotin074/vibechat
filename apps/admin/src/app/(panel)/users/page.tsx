@@ -240,7 +240,11 @@ export default function UsersPage() {
           ) : null}
           {audit?.running ? (
             <div className="flex items-center gap-2 text-sm text-muted">
-              <Loader2 className="size-4 animate-spin" /> در حال بررسی… (پنجره را باز بگذارید)
+              <Loader2 className="size-4 animate-spin" /> در حال بررسی… {fmtNum(audit.checked)} از {fmtNum(audit.total)}
+            </div>
+          ) : audit?.finishedAt && audit.checked < audit.total ? (
+            <div className="rounded-xl bg-warn/10 px-4 py-3 text-sm leading-7 text-warn">
+              بررسی در {fmtNum(audit.checked)} از {fmtNum(audit.total)} ماند. دوباره «شروع بررسی» را بزنید تا بقیه هم چک شوند.
             </div>
           ) : audit?.finishedAt ? (
             <div className="rounded-xl bg-ok/10 px-4 py-3 text-sm leading-7 text-ok">
