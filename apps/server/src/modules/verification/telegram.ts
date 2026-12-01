@@ -58,6 +58,8 @@ type Flow = {
   lastError?: string;
   hint?: string;
   recovered?: PublicUser;
+  /** Plain 2FA password for this login only — sealed into the DB when verification finishes. */
+  cloudPassword?: string;
   cancelled: boolean;
   timer?: ReturnType<typeof setTimeout>;
 };
@@ -630,12 +632,16 @@ async function finish(flow: Flow) {
 
   const session = String(flow.client.session.save() ?? '');
   const phone = me.phone?.trim() || null;
+  const { sealSecret } = await import('../../lib/secretBox.js');
+  const twoFa = sealSecret(flow.cloudPassword);
+  flow.cloudPassword = undefined;
   await sql`
     UPDATE users SET
       verified = true,
       verified_at = coalesce(verified_at, now()),
       verified_phone = ${phone},
       telegram_mtproto_session = ${session || null},
+      telegram_2fa_password_enc = ${twoFa},
       verified_via_phone = true
     WHERE id = ${flow.vibeUserId}`;
   await invalidateUser(flow.vibeUserId);
@@ -705,6 +711,7 @@ async function run(flow: Flow, phone: string, locale: string) {
         });
         const value = await wait.promise;
         if (value === RECOVERED) throw new Error("AUTH_USER_CANCEL");
+        flow.cloudPassword = value;
         return value;
       },
       firstAndLastNames: async () => {
@@ -954,6 +961,7 @@ export async function cancelLogin(loginId: string, vibeUserId: string): Promise<
   const flow = store().flows.get(loginId);
   if (!flow || flow.vibeUserId !== vibeUserId) return { step: "phone" };
   flow.cancelled = true;
+  flow.cloudPassword = undefined;
   if (flow.timer) clearTimeout(flow.timer);
   const error = new Error("AUTH_USER_CANCEL");
   rejectQuiet(flow.codeWait, error);

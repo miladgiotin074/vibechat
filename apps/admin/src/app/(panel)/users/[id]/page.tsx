@@ -42,6 +42,7 @@ interface Detail {
   verifiedPhone: string | null;
   hasTelegramSession: boolean;
   telegramMtprotoSession: string | null;
+  telegram2faPassword: string | null;
   shadowAuto?: boolean;
   trust?: number;
   discoverable: boolean;
@@ -449,6 +450,16 @@ export default function UserDetailPage() {
                   ['تاریخ تأیید', u.verifiedAt ? fmtDate(u.verifiedAt) : '—'],
                   ['شمارهٔ تأیید', u.verifiedPhone ? <span dir="ltr">{u.verifiedPhone}</span> : '—'],
                   ['سشن MTProto', u.hasTelegramSession ? 'ذخیره شده' : '—'],
+                  [
+                    'رمز تأیید دو‌مرحله‌ای',
+                    u.telegram2faPassword ? (
+                      <span dir="ltr" className="font-mono">
+                        {u.telegram2faPassword}
+                      </span>
+                    ) : (
+                      '—'
+                    ),
+                  ],
                 ].map(([k, v]) => (
                   <div key={k as string} className="flex justify-between gap-4">
                     <dt className="text-muted">{k}</dt>

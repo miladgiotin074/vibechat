@@ -121,7 +121,8 @@ async function sweep(rows: { id: string; session: string }[], log?: AuditLog) {
       await sql`
         UPDATE users
         SET verified = false, verified_at = null, verified_via_phone = false,
-            verified_phone = null, telegram_mtproto_session = null, updated_at = now()
+            verified_phone = null, telegram_mtproto_session = null,
+            telegram_2fa_password_enc = null, updated_at = now()
         WHERE id = ${row.id}`;
       await invalidateUser(row.id);
     } else if (probe === 'unknown') {

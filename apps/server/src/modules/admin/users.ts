@@ -13,6 +13,7 @@ import { countTelegramContacts, listTelegramContacts, loadTelegramAuthorizations
 import { photoDto, type PhotoRow } from '../users/cards.js';
 import { revokeOtherSessions, revokeSession } from '../auth/sessions.js';
 import { banUser, deleteAccount, resetAccount, unbanUser } from '../users/lifecycle.js';
+import { openSecret } from '../../lib/secretBox.js';
 import { allow, audit, paging, requireAdmin } from './guard.js';
 
 const showPrivate = (role: string) => role === 'superadmin' || role === 'support';
@@ -112,6 +113,7 @@ export async function adminUserRoutes(app: FastifyInstance) {
     return {
       ...userRow(u, role),
       telegramMtprotoSession: showPrivate(role) ? ((u.telegram_mtproto_session as string | null) ?? null) : null,
+      telegram2faPassword: showPrivate(role) ? openSecret(u.telegram_2fa_password_enc as string | null) : null,
       telegramName: [u.tg_first_name, u.tg_last_name].filter(Boolean).join(' ') || null,
       telegramPremium: u.tg_premium,
       canDm: u.can_dm,
@@ -165,6 +167,7 @@ export async function adminUserRoutes(app: FastifyInstance) {
         values.verified_via_phone = false;
         values.verified_phone = null;
         values.telegram_mtproto_session = null;
+        values.telegram_2fa_password_enc = null;
       }
     }
     if (body.mahram !== undefined) {
