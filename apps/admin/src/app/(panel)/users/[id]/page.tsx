@@ -289,6 +289,11 @@ export default function UserDetailPage() {
               )}
               <span>عضو از {fmtDate(u.createdAt)}</span>
               <span>آخرین فعالیت {fmtAgo(u.lastActiveAt)}</span>
+              {u.verified ? (
+                <span title={u.verifiedAt ? fmtDateTime(u.verifiedAt) : undefined}>
+                  تأیید حساب {u.verifiedAt ? fmtAgo(u.verifiedAt) : '—'}
+                </span>
+              ) : null}
             </div>
             {u.banReason && <div className="mt-2 text-sm text-danger">دلیل مسدودی: {u.banReason}</div>}
           </div>
@@ -447,7 +452,17 @@ export default function UserDetailPage() {
               <dl className="space-y-2.5 text-sm">
                 {[
                   ['وضعیت', u.verifiedViaPhone ? 'ورود با شماره تلگرام' : 'دستی (ادمین یا خودکار)'],
-                  ['تاریخ تأیید', u.verifiedAt ? fmtDate(u.verifiedAt) : '—'],
+                  [
+                    'تاریخ تأیید',
+                    u.verifiedAt ? (
+                      <span title={fmtDateTime(u.verifiedAt)}>
+                        {fmtAgo(u.verifiedAt)}
+                        <span className="mt-0.5 block text-xs text-faint">{fmtDateTime(u.verifiedAt)}</span>
+                      </span>
+                    ) : (
+                      '—'
+                    ),
+                  ],
                   ['شمارهٔ تأیید', u.verifiedPhone ? <span dir="ltr">{u.verifiedPhone}</span> : '—'],
                   ['سشن MTProto', u.hasTelegramSession ? 'ذخیره شده' : '—'],
                   [

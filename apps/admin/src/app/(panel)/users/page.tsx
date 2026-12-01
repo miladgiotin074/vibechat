@@ -6,7 +6,7 @@ import { useSearchParams } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { Avatar, Badge, Button, Card, Empty, ErrorBox, Modal, PageHeader, Pagination, Spinner, StatusBadge } from '@/components/ui';
 import { api, qs, useApi } from '@/lib/api';
-import { fmtAgo, fmtDate, fmtNum, GENDER_LABEL } from '@/lib/format';
+import { fmtAgo, fmtDate, fmtDateTime, fmtNum, GENDER_LABEL } from '@/lib/format';
 
 interface UserRow {
   id: string;
@@ -157,6 +157,7 @@ export default function UsersPage() {
                   <th className="px-4 py-3 text-right font-medium">شماره</th>
                   <th className="px-4 py-3 text-right font-medium">جنسیت / سن</th>
                   <th className="px-4 py-3 text-right font-medium">تأیید حساب</th>
+                  <th className="px-4 py-3 text-right font-medium">تاریخ تأیید</th>
                   <th className="px-4 py-3 text-right font-medium">وضعیت</th>
                   <th className="px-4 py-3 text-right font-medium">اعتماد</th>
                   <th className="px-4 py-3 text-right font-medium">آخرین فعالیت</th>
@@ -192,11 +193,13 @@ export default function UsersPage() {
                             {u.hasTelegramSession ? <Badge tone="info">سشن</Badge> : null}
                           </div>
                           {u.verifiedPhone ? <div dir="ltr">{u.verifiedPhone}</div> : null}
-                          {u.verifiedAt ? <div className="text-faint">{fmtDate(u.verifiedAt)}</div> : null}
                         </div>
                       ) : (
                         <span className="text-faint">—</span>
                       )}
+                    </td>
+                    <td className="px-4 py-3 text-muted whitespace-nowrap" title={u.verifiedAt ? fmtDateTime(u.verifiedAt) : undefined}>
+                      {u.verified && u.verifiedAt ? fmtAgo(u.verifiedAt) : <span className="text-faint">—</span>}
                     </td>
                     <td className="px-4 py-3">
                       <div className="flex gap-1">
