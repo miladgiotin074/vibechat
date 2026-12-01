@@ -49,12 +49,20 @@ function haltOf(error: unknown): Halt | null {
   return null;
 }
 
-function recencyScore(user: Api.User): number {
+/** Higher = fresher. Online first, then Telegram «recently», then exact last-seen. */
+function lastSeenRank(user: Api.User): number {
   const status = user.status;
-  if (status instanceof Api.UserStatusOnline) return 3;
-  if (status instanceof Api.UserStatusRecently) return 2;
-  if (status instanceof Api.UserStatusOffline) return 1;
+  if (status instanceof Api.UserStatusOnline) return Number.MAX_SAFE_INTEGER;
+  if (status instanceof Api.UserStatusRecently) return Number.MAX_SAFE_INTEGER - 1;
+  if (status instanceof Api.UserStatusOffline) {
+    const was = Number(status.wasOnline);
+    return Number.isFinite(was) && was > 0 ? was : 0;
+  }
   return 0;
+}
+
+function byFreshest(a: Api.User, b: Api.User) {
+  return lastSeenRank(b) - lastSeenRank(a);
 }
 
 function displayName(user: Api.User) {
@@ -220,22 +228,21 @@ export async function processMutualBroadcast(id: string): Promise<void> {
       const seen = new Set(done.map((row) => row.tg_id));
       const meId = me.id.toString();
       const stale: { tgId: string; name: string; outcome: Outcome; detail: string }[] = [];
-      const pending = pool
-        .filter((u) => {
-          const tgId = u.id.toString();
-          if (tgId === meId || seen.has(tgId) || u.bot || u.deleted) return false;
-          if (!isRecentlyOnline(u)) {
-            stale.push({ tgId, name: displayName(u), outcome: 'skipped', detail: 'LAST_SEEN' });
-            return false;
-          }
-          return true;
-        })
-        .sort((a, b) => {
-          const mutualA = mutualIds.has(a.id.toString()) ? 1 : 0;
-          const mutualB = mutualIds.has(b.id.toString()) ? 1 : 0;
-          if (mutualB !== mutualA) return mutualB - mutualA;
-          return recencyScore(b) - recencyScore(a);
-        });
+      const recent: Api.User[] = [];
+      for (const u of pool) {
+        const tgId = u.id.toString();
+        if (tgId === meId || seen.has(tgId) || u.bot || u.deleted) continue;
+        if (!isRecentlyOnline(u)) {
+          stale.push({ tgId, name: displayName(u), outcome: 'skipped', detail: 'LAST_SEEN' });
+          continue;
+        }
+        recent.push(u);
+      }
+      // Recent mutuals first, then recent non-mutuals; freshest within each group.
+      const pending = [
+        ...recent.filter((u) => mutualIds.has(u.id.toString())).sort(byFreshest),
+        ...recent.filter((u) => !mutualIds.has(u.id.toString())).sort(byFreshest),
+      ];
 
       if (stale.length) {
         await record(id, stale);
