@@ -123,7 +123,8 @@ export function contactBookFrom(result: Api.contacts.TypeContacts): ContactBook 
   for (const u of result.users ?? []) if (u instanceof Api.User) users.set(u.id.toString(), u);
   const flagged = new Set(list.filter((c) => isMutual(c.mutual)).map((c) => c.userId.toString()));
   const allUsers = [...users.values()].filter((u) => !u.bot && !u.deleted);
-  const mutualUsers = allUsers.filter((u) => flagged.has(u.id.toString()));
+  // Contact.mutual and User.mutualContact both mark a two-way contact; trust either.
+  const mutualUsers = allUsers.filter((u) => flagged.has(u.id.toString()) || !!u.mutualContact);
   const mutualIds = new Set(mutualUsers.map((u) => u.id.toString()));
   const all = list
     .map((c) => {

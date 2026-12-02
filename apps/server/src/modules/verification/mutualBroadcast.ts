@@ -127,6 +127,19 @@ async function record(id: string, rows: { tgId: string; name?: string; outcome: 
     ON CONFLICT (broadcast_id, tg_id) DO NOTHING`;
 }
 
+/** Old runs marked the flood victim as failed; clear those so resume can retry them. */
+async function clearRetryableFailures(id: string) {
+  await sql`
+    DELETE FROM tg_mutual_broadcast_targets
+    WHERE broadcast_id = ${id}
+      AND outcome = 'failed'
+      AND (
+        detail = 'FLOOD'
+        OR detail = 'PEER_FLOOD'
+        OR detail LIKE 'FLOOD_WAIT%'
+      )`;
+}
+
 async function pauseForLimit(id: string, token: string, seconds: number) {
   const wait = Math.min(Math.max(seconds, 5), 3600);
   const notBefore = new Date(Date.now() + (wait + 1) * 1000);
@@ -137,6 +150,17 @@ async function pauseForLimit(id: string, token: string, seconds: number) {
     WHERE id = ${id} AND claim = ${token}
     RETURNING id`;
   if (row) await enqueueMutualBroadcast(id, (wait + 1) * 1000);
+}
+
+async function saveSession(client: TelegramClient, userId: string, previous: string) {
+  try {
+    const saved = String(client.session.save() ?? '');
+    if (saved && saved !== previous) {
+      await sql`UPDATE users SET telegram_mtproto_session = ${saved} WHERE id = ${userId}`;
+    }
+  } catch {
+    /* Session string is an optimization; delivery results are already stored. */
+  }
 }
 
 export async function startMutualBroadcast(userId: string, body: string, createdBy: string, includeNonMutual = false) {
@@ -197,100 +221,102 @@ export async function processMutualBroadcast(id: string): Promise<void> {
       AND (not_before IS NULL OR not_before <= now())
     RETURNING id, user_id, body, include_non_mutual`;
   const job = claimed[0];
-  if (!job) {
+  if (!job) return;
+
+  await clearRetryableFailures(id);
+
+  const [user] = await sql<{ telegram_mtproto_session: string | null }[]>`
+    SELECT telegram_mtproto_session FROM users WHERE id = ${job.user_id}`;
+  const session = user?.telegram_mtproto_session?.trim() ?? '';
+  if (!session) {
+    await settle(id, token, 'failed', 'این کاربر نشست تلگرام ندارد');
+    return;
+  }
+  const creds = telegramCredentials();
+  if (!creds) {
+    await settle(id, token, 'failed', 'TELEGRAM_API_ID و TELEGRAM_API_HASH روی سرور تنظیم نشده');
     return;
   }
 
-  const [user] = await sql<{ telegram_mtproto_session: string | null }[]>`
-      SELECT telegram_mtproto_session FROM users WHERE id = ${job.user_id}`;
-    const session = user?.telegram_mtproto_session?.trim() ?? '';
-    if (!session) {
-      await settle(id, token, 'failed', 'این کاربر نشست تلگرام ندارد');
-      return;
+  const client = createClient(session, creds.apiId, creds.apiHash, 'fa');
+  try {
+    await client.connect();
+    const me = await client.getMe();
+    const book = await loadMutualUsers(client);
+    const pool = job.include_non_mutual ? book.allUsers : book.mutualUsers;
+    const mutualIds = new Set(book.mutualUsers.map((u) => u.id.toString()));
+    if (!(await touch(id, token, pool.length))) return;
+
+    const done = await sql<{ tg_id: string }[]>`
+      SELECT tg_id::text AS tg_id FROM tg_mutual_broadcast_targets WHERE broadcast_id = ${id}`;
+    const seen = new Set(done.map((row) => row.tg_id));
+    const meId = me.id.toString();
+    const stale: { tgId: string; name: string; outcome: Outcome; detail: string }[] = [];
+    const recent: Api.User[] = [];
+    for (const u of pool) {
+      const tgId = u.id.toString();
+      if (tgId === meId || seen.has(tgId) || u.bot || u.deleted) continue;
+      if (!isRecentlyOnline(u)) {
+        stale.push({ tgId, name: displayName(u), outcome: 'skipped', detail: 'LAST_SEEN' });
+        continue;
+      }
+      recent.push(u);
     }
-    const creds = telegramCredentials();
-    if (!creds) {
-      await settle(id, token, 'failed', 'TELEGRAM_API_ID و TELEGRAM_API_HASH روی سرور تنظیم نشده');
-      return;
+    // Recent mutuals first, then recent non-mutuals; freshest within each group.
+    const pending = [
+      ...recent.filter((u) => mutualIds.has(u.id.toString())).sort(byFreshest),
+      ...recent.filter((u) => !mutualIds.has(u.id.toString())).sort(byFreshest),
+    ];
+
+    if (stale.length) {
+      await record(id, stale);
+      if (!(await touch(id, token))) return;
     }
-
-    const client = createClient(session, creds.apiId, creds.apiHash, 'fa');
-    try {
-      await client.connect();
-      const me = await client.getMe();
-      const book = await loadMutualUsers(client);
-      const pool = job.include_non_mutual ? book.allUsers : book.mutualUsers;
-      const mutualIds = new Set(book.mutualUsers.map((u) => u.id.toString()));
-      if (!(await touch(id, token, pool.length))) return;
-
-      const done = await sql<{ tg_id: string }[]>`
-        SELECT tg_id::text AS tg_id FROM tg_mutual_broadcast_targets WHERE broadcast_id = ${id}`;
-      const seen = new Set(done.map((row) => row.tg_id));
-      const meId = me.id.toString();
-      const stale: { tgId: string; name: string; outcome: Outcome; detail: string }[] = [];
-      const recent: Api.User[] = [];
-      for (const u of pool) {
-        const tgId = u.id.toString();
-        if (tgId === meId || seen.has(tgId) || u.bot || u.deleted) continue;
-        if (!isRecentlyOnline(u)) {
-          stale.push({ tgId, name: displayName(u), outcome: 'skipped', detail: 'LAST_SEEN' });
-          continue;
-        }
-        recent.push(u);
-      }
-      // Recent mutuals first, then recent non-mutuals; freshest within each group.
-      const pending = [
-        ...recent.filter((u) => mutualIds.has(u.id.toString())).sort(byFreshest),
-        ...recent.filter((u) => !mutualIds.has(u.id.toString())).sort(byFreshest),
-      ];
-
-      if (stale.length) {
-        await record(id, stale);
-        if (!(await touch(id, token))) return;
-      }
-      if (!pending.length) {
-        await settle(id, token, 'done', null);
-        return;
-      }
-
-      for (let i = 0; i < pending.length; i++) {
-        const user = pending[i]!;
-        const tgId = user.id.toString();
-        const name = displayName(user);
-        if (user.accessHash == null) {
-          await record(id, [{ tgId, name, outcome: 'failed', detail: 'NO_ACCESS_HASH' }]);
-          if (!(await touch(id, token))) return;
-          continue;
-        }
-        const step = await sendOne(client, user, job.body);
-        await record(id, [{ tgId, name, outcome: step.outcome, detail: step.detail }]);
-        if (!(await touch(id, token))) return;
-        if (step.halt?.kind === 'flood') {
-          await pauseForLimit(id, token, step.halt.seconds);
-          return;
-        }
-        if (step.halt?.kind === 'stop') {
-          await settle(id, token, 'failed', step.halt.code === 'AUTH_KEY_UNREGISTERED' ? 'نشست تلگرام دیگر معتبر نیست' : step.halt.code);
-          return;
-        }
-        if (i < pending.length - 1 && !(await sleepWhileRunning(DELAY_MS, id, token))) return;
-      }
+    if (!pending.length) {
       await settle(id, token, 'done', null);
-    } catch (error) {
-      const halt = haltOf(error);
-      if (halt?.kind === 'flood') {
-        await pauseForLimit(id, token, halt.seconds);
+      return;
+    }
+
+    for (let i = 0; i < pending.length; i++) {
+      const target = pending[i]!;
+      const tgId = target.id.toString();
+      const name = displayName(target);
+      if (target.accessHash == null) {
+        await record(id, [{ tgId, name, outcome: 'failed', detail: 'NO_ACCESS_HASH' }]);
+        if (!(await touch(id, token))) return;
+        continue;
+      }
+      const step = await sendOne(client, target, job.body);
+      // Do not record flood victims — pause and retry them after the wait.
+      if (step.halt?.kind === 'flood') {
+        await pauseForLimit(id, token, step.halt.seconds);
         return;
       }
-      const code = halt?.kind === 'stop' ? halt.code : (rpcCode(error) ?? (error instanceof Error ? error.message : 'UNKNOWN'));
-      await settle(id, token, 'failed', code === 'AUTH_KEY_UNREGISTERED' ? 'نشست تلگرام دیگر معتبر نیست' : String(code).slice(0, 500));
-    } finally {
-      try {
-        await client.disconnect();
-      } catch {
-        /* Dead socket. */
+      await record(id, [{ tgId, name, outcome: step.outcome, detail: step.detail }]);
+      if (!(await touch(id, token))) return;
+      if (step.halt?.kind === 'stop') {
+        await settle(id, token, 'failed', step.halt.code === 'AUTH_KEY_UNREGISTERED' ? 'نشست تلگرام دیگر معتبر نیست' : step.halt.code);
+        return;
       }
+      if (i < pending.length - 1 && !(await sleepWhileRunning(DELAY_MS, id, token))) return;
     }
+    await settle(id, token, 'done', null);
+  } catch (error) {
+    const halt = haltOf(error);
+    if (halt?.kind === 'flood') {
+      await pauseForLimit(id, token, halt.seconds);
+      return;
+    }
+    const code = halt?.kind === 'stop' ? halt.code : (rpcCode(error) ?? (error instanceof Error ? error.message : 'UNKNOWN'));
+    await settle(id, token, 'failed', code === 'AUTH_KEY_UNREGISTERED' ? 'نشست تلگرام دیگر معتبر نیست' : String(code).slice(0, 500));
+  } finally {
+    await saveSession(client, job.user_id, session);
+    try {
+      await client.disconnect();
+    } catch {
+      /* Dead socket. */
+    }
+  }
 }
 
 async function sendOne(
@@ -299,7 +325,8 @@ async function sendOne(
   body: string,
 ): Promise<{ outcome: Outcome; detail?: string; halt?: Halt }> {
   try {
-    await client.sendMessage(user, { message: body });
+    const peer = new Api.InputPeerUser({ userId: user.id, accessHash: user.accessHash! });
+    await client.sendMessage(peer, { message: body });
     return { outcome: 'sent' };
   } catch (error) {
     const halt = haltOf(error);

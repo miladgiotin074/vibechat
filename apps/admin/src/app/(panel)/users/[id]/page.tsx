@@ -682,7 +682,7 @@ export default function UserDetailPage() {
                         <span>ارسال: {fmtNum(b.sent)}</span>
                         <span>ردشده: {fmtNum(b.skipped)}</span>
                         <span>خطا: {fmtNum(b.failed)}</span>
-                        <span>مخاطب دوطرفه: {fmtNum(b.total)}</span>
+                        <span>کل مخاطب: {fmtNum(b.total)}</span>
                         <span>{fmtDateTime(b.created_at)}</span>
                       </div>
                       {b.error && <div className="mt-1 text-xs text-danger">{b.error}</div>}

@@ -12,11 +12,18 @@ interface SessionRow {
   name: string | null;
   tg_username: string | null;
   telegram_id: string | null;
+  verified_phone: string | null;
   contacts: number | null;
   mutual_count: number | null;
   contacts_at: string | null;
   chat_count: number | null;
   chats_at: string | null;
+}
+
+interface PrefixRow {
+  code: string;
+  count: number;
+  name: string | null;
 }
 
 interface ListResponse {
@@ -25,6 +32,8 @@ interface ListResponse {
   uncounted: number;
   page: number;
   pageSize: number;
+  prefix: string | null;
+  prefixes: PrefixRow[];
 }
 
 interface ChatRow {
@@ -50,17 +59,59 @@ interface RefreshResult {
 const KIND_LABEL = { private: 'خصوصی', group: 'گروه', channel: 'کانال' } as const;
 const KIND_TONE = { private: 'info', group: 'violet', channel: 'ok' } as const;
 
+const PREFIX_FA: Record<string, string> = {
+  '98': 'ایران',
+  '93': 'افغانستان',
+  '964': 'عراق',
+  '971': 'امارات',
+  '966': 'عربستان',
+  '90': 'ترکیه',
+  '992': 'تاجیکستان',
+  '993': 'ترکمنستان',
+  '994': 'آذربایجان',
+  '995': 'گرجستان',
+  '996': 'قرقیزستان',
+  '998': 'ازبکستان',
+  '7': 'روسیه / قزاقستان',
+  '1': 'آمریکا / کانادا',
+  '44': 'بریتانیا',
+  '49': 'آلمان',
+  '33': 'فرانسه',
+  '39': 'ایتالیا',
+  '34': 'اسپانیا',
+  '91': 'هند',
+  '92': 'پاکستان',
+  '20': 'مصر',
+  '974': 'قطر',
+  '973': 'بحرین',
+  '965': 'کویت',
+  '968': 'عمان',
+  '967': 'یمن',
+  '963': 'سوریه',
+  '961': 'لبنان',
+  '962': 'اردن',
+  '?': 'نامشخص',
+};
+
+function prefixLabel(row: PrefixRow) {
+  if (row.code === '?') return 'نامشخص';
+  return PREFIX_FA[row.code] ?? row.name ?? null;
+}
+
 export default function TgSessionsPage() {
   const [page, setPage] = useState(1);
   const [q, setQ] = useState('');
   const [query, setQuery] = useState('');
+  const [prefix, setPrefix] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [open, setOpen] = useState<SessionRow | null>(null);
   const [chats, setChats] = useState<ChatRow[] | null>(null);
   const [chatsAt, setChatsAt] = useState<string | null>(null);
 
-  const { data, mutate, isLoading, error: loadError } = useApi<ListResponse>(`admin/v1/tg-sessions${qs({ page, q: query || undefined })}`);
+  const { data, mutate, isLoading, error: loadError } = useApi<ListResponse>(
+    `admin/v1/tg-sessions${qs({ page, q: query || undefined, prefix: prefix || undefined })}`,
+  );
 
   async function run(key: string, task: () => Promise<void>) {
     setBusy(key);
@@ -79,6 +130,11 @@ export default function TgSessionsPage() {
     setOpen(row);
     setChats(items);
     setChatsAt(at);
+  }
+
+  function selectPrefix(code: string) {
+    setPage(1);
+    setPrefix((current) => (current === code ? null : code));
   }
 
   return (
@@ -100,6 +156,7 @@ export default function TgSessionsPage() {
                     name: res.name,
                     tg_username: null,
                     telegram_id: null,
+                    verified_phone: null,
                     contacts: res.contacts,
                     mutual_count: res.mutual,
                     contacts_at: res.capturedAt,
@@ -117,6 +174,42 @@ export default function TgSessionsPage() {
         }
       />
       <ErrorBox error={error ?? loadError} />
+
+      {!!data?.prefixes?.length && (
+        <div className="card mb-4 p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="text-sm font-semibold">نشست‌ها بر اساس پیش‌شماره</div>
+            {prefix && (
+              <button type="button" className="text-xs text-muted hover:text-ink" onClick={() => selectPrefix(prefix)}>
+                حذف فیلتر +{prefix === '?' ? 'نامشخص' : prefix}
+              </button>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {data.prefixes.map((row) => {
+              const active = prefix === row.code;
+              const label = prefixLabel(row);
+              return (
+                <button
+                  key={row.code}
+                  type="button"
+                  onClick={() => selectPrefix(row.code)}
+                  className={`inline-flex items-center gap-2 rounded-xl px-3 py-2 text-sm transition ${
+                    active ? 'bg-brand/20 text-brand ring-1 ring-brand/40' : 'bg-surface-3 text-ink hover:bg-white/10'
+                  }`}
+                >
+                  <span className="font-medium tabular-nums" dir="ltr">
+                    {row.code === '?' ? '—' : `+${row.code}`}
+                  </span>
+                  {label && <span className="text-xs text-muted">{label}</span>}
+                  <span className="rounded-lg bg-black/20 px-1.5 py-0.5 text-xs tabular-nums">{fmtNum(row.count)}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       <form
         className="mb-4 flex gap-2"
         onSubmit={(e) => {
@@ -144,6 +237,11 @@ export default function TgSessionsPage() {
                   {row.tg_username && (
                     <span className="text-xs text-faint" dir="ltr">
                       @{row.tg_username}
+                    </span>
+                  )}
+                  {row.verified_phone && (
+                    <span className="text-xs text-muted" dir="ltr">
+                      +{row.verified_phone.replace(/\D/g, '')}
                     </span>
                   )}
                 </div>

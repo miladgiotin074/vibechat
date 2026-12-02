@@ -1,7 +1,9 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import { CALLING_CODES } from '../../lib/callingCodes.js';
 import { sql } from '../../lib/db.js';
 import { badRequest, notFound } from '../../lib/errors.js';
+import { countByCallingCode } from '../../lib/phonePrefix.js';
 import { normalizeText } from '../../lib/text.js';
 import { parse, zUuid } from '../../lib/validate.js';
 import { clientAbortSignal, nextUncountedSessionUser, readChatSnapshot, refreshAccountSnapshot, saveChatSnapshot, withStoredClient } from '../verification/accountSnapshot.js';
@@ -14,6 +16,28 @@ const sessionWhere = sql`
   AND u.deleted_at IS NULL
   AND u.status NOT IN ('deleted', 'banned')`;
 
+const PREFIX_CODES = new Set<string>(CALLING_CODES);
+
+/** Digits start with this calling code, and not with any longer known code that shares the same start. */
+function prefixFilter(prefix: string) {
+  const longer = CALLING_CODES.filter((code) => code.length > prefix.length && code.startsWith(prefix));
+  const digits = sql`regexp_replace(coalesce(u.verified_phone, ''), '[^0-9]', '', 'g')`;
+  let exclude = sql``;
+  for (const code of longer) {
+    exclude = sql`${exclude} AND ${digits} NOT LIKE ${code + '%'}`;
+  }
+  return sql`AND ${digits} LIKE ${prefix + '%'} ${exclude}`;
+}
+
+function phoneFilterSql(prefix: string | undefined) {
+  if (!prefix) return sql``;
+  if (prefix === '?') {
+    return sql`AND (u.verified_phone IS NULL OR length(regexp_replace(coalesce(u.verified_phone, ''), '[^0-9]', '', 'g')) = 0)`;
+  }
+  if (!PREFIX_CODES.has(prefix)) return sql``;
+  return prefixFilter(prefix);
+}
+
 export async function adminTgSessionRoutes(app: FastifyInstance) {
   app.addHook('preHandler', requireAdmin);
 
@@ -21,6 +45,11 @@ export async function adminTgSessionRoutes(app: FastifyInstance) {
     const q = parse(
       z.object({
         q: z.string().max(100).optional(),
+        prefix: z
+          .string()
+          .max(4)
+          .refine((v) => v === '?' || /^\d{1,4}$/.test(v))
+          .optional(),
         page: z.coerce.number().int().optional(),
       }),
       req.query,
@@ -34,10 +63,12 @@ export async function adminTgSessionRoutes(app: FastifyInstance) {
         : term.startsWith('@')
           ? sql`AND lower(u.tg_username) LIKE ${term.slice(1).toLowerCase() + '%'}`
           : sql`AND (u.name ILIKE ${'%' + term + '%'} OR lower(coalesce(u.tg_username, '')) LIKE ${term.toLowerCase() + '%'})`;
+    const phoneFilter = phoneFilterSql(q.prefix);
 
-    const [items, totals] = await Promise.all([
+    const [items, totals, phones] = await Promise.all([
       sql`
         SELECT u.id, u.name, u.tg_username, u.telegram_id::text AS telegram_id,
+               u.verified_phone,
                s.count AS contacts, s.mutual_count, s.captured_at AS contacts_at,
                c.chat_count, c.captured_at AS chats_at
         FROM users u
@@ -45,6 +76,7 @@ export async function adminTgSessionRoutes(app: FastifyInstance) {
         LEFT JOIN tg_chat_snapshots c ON c.user_id = u.id
         WHERE ${sessionWhere}
         ${search}
+        ${phoneFilter}
         ORDER BY s.mutual_count DESC NULLS LAST, u.created_at
         LIMIT ${limit} OFFSET ${offset}`,
       sql<{ total: number; uncounted: number }[]>`
@@ -53,9 +85,21 @@ export async function adminTgSessionRoutes(app: FastifyInstance) {
         FROM users u
         LEFT JOIN tg_contact_snapshots s ON s.user_id = u.id
         WHERE ${sessionWhere}
-        ${search}`,
+        ${search}
+        ${phoneFilter}`,
+      sql<{ phone: string | null }[]>`
+        SELECT u.verified_phone AS phone FROM users u WHERE ${sessionWhere}`,
     ]);
-    return { items, total: totals[0]?.total ?? 0, uncounted: totals[0]?.uncounted ?? 0, page, pageSize };
+
+    return {
+      items,
+      total: totals[0]?.total ?? 0,
+      uncounted: totals[0]?.uncounted ?? 0,
+      page,
+      pageSize,
+      prefix: q.prefix ?? null,
+      prefixes: countByCallingCode(phones.map((row) => row.phone)),
+    };
   });
 
   app.get('/admin/v1/tg-sessions/:id/chats', { preHandler: allow('support') }, async (req) => {
