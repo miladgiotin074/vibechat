@@ -204,41 +204,19 @@ export default function Chat({ matchId }: { matchId: string }) {
       <header className="flex shrink-0 items-center gap-3 border-b border-line px-4 py-2.5 glass">
         <button className="flex min-w-0 flex-1 items-center gap-3 text-right" onClick={() => peer && nav.push({ name: 'profile', userId: peer.id })}>
           <Avatar src={peer?.photo} name={peer?.name} size={44} online={peer?.online} />
-          <div className="min-w-0 flex-1">
-            <div className="flex min-w-0 items-center gap-1.5">
-              <span className="min-w-0 truncate text-[16px] font-bold">{peer?.name ?? '…'}</span>
-              {peer?.verified ? <VerifiedTick size={18} className="shrink-0" /> : null}
-              {peer?.age ? <span className="shrink-0 text-[14px] text-muted tabular">{peer.age.toLocaleString('fa-IR')}</span> : null}
-            </div>
-            <div
-              className={clsx(
-                'mt-0.5 flex items-center gap-1.5 text-[12px]',
-                typing || peer?.online ? 'text-mint' : peer?.verified ? 'text-sky' : 'text-faint',
-              )}
-            >
-              {typing ? (
-                'در حال نوشتن…'
-              ) : peer?.online ? (
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <span className="truncate text-[16px] font-bold">{peer?.name ?? '…'}</span>
+              {peer?.verified ? (
                 <>
-                  <span>آنلاین</span>
-                  {peer.verified ? (
-                    <>
-                      <span className="text-faint">·</span>
-                      <span className="inline-flex items-center gap-1">
-                        <VerifiedTick size={12} />
-                        تأییدشده
-                      </span>
-                    </>
-                  ) : null}
+                  <VerifiedTick size={16} />
+                  <span className="shrink-0 text-[12px] font-semibold text-sky">تأییدشده</span>
                 </>
-              ) : peer?.verified ? (
-                <span className="inline-flex items-center gap-1">
-                  <VerifiedTick size={12} />
-                  حساب تأییدشده
-                </span>
-              ) : (
-                'برای دیدن پروفایل لمس کن'
-              )}
+              ) : null}
+              {peer?.age ? <span className="text-[14px] text-muted tabular">{peer.age.toLocaleString('fa-IR')}</span> : null}
+            </div>
+            <div className={clsx('text-[12px]', typing ? 'text-mint' : peer?.online ? 'text-mint' : 'text-faint')}>
+              {typing ? 'در حال نوشتن…' : peer?.online ? 'آنلاین' : 'برای دیدن پروفایل لمس کن'}
             </div>
           </div>
         </button>
@@ -382,13 +360,7 @@ export default function Chat({ matchId }: { matchId: string }) {
 
       <Sheet open={menu} onClose={() => setMenu(false)}>
         <div className="-mx-5 divide-y divide-line">
-          <Row
-            icon={<User />}
-            tint="violet"
-            title="دیدن پروفایل"
-            subtitle={peer?.verified ? 'حساب تأییدشده' : undefined}
-            onClick={() => (setMenu(false), peer && nav.push({ name: 'profile', userId: peer.id }))}
-          />
+          <Row icon={<User />} tint="violet" title="دیدن پروفایل" onClick={() => (setMenu(false), peer && nav.push({ name: 'profile', userId: peer.id }))} />
           {peer?.telegramUsername ? (
             <Row icon={<AtSign />} tint="sky" title="پیام در تلگرام" subtitle={'@' + peer.telegramUsername} onClick={() => openTelegram(`https://t.me/${peer.telegramUsername}`)} />
           ) : null}

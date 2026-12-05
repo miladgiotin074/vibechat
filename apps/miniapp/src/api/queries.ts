@@ -1,4 +1,5 @@
 import { QueryClient, useInfiniteQuery, useMutation, useQuery } from '@tanstack/react-query';
+import { useUi } from '@/store/ui';
 import { api } from './client';
 import type {
   Card,
@@ -53,17 +54,29 @@ export const useGate = (enabled: boolean) => useQuery({ queryKey: keys.gate, que
 export const useSummary = () =>
   useQuery({ queryKey: keys.summary, queryFn: () => api.get<Summary>('/v1/notifications/summary'), refetchInterval: 60_000 });
 
-type ConversationsPage = { items: Conversation[]; nextBefore: string | null; archivedCount?: number };
-type ConversationsInfinite = { pages: ConversationsPage[]; pageParams: unknown[] };
+export interface ConversationPage {
+  items: Conversation[];
+  nextBefore: string | null;
+  archivedCount?: number;
+}
+
+type ConversationCache = { pages: ConversationPage[]; pageParams: unknown[] };
+
+/** One page of every conversation already loaded, keeping the cursor for the next older page. */
+function packConversations(old: ConversationCache, items: Conversation[]): ConversationCache {
+  const last = old.pages[old.pages.length - 1];
+  return {
+    pages: [{ items, nextBefore: last?.nextBefore ?? null, archivedCount: old.pages[0]?.archivedCount }],
+    pageParams: [old.pageParams[0] ?? null],
+  };
+}
 
 export const useConversations = () =>
   useInfiniteQuery({
     queryKey: keys.conversations,
     initialPageParam: null as string | null,
     queryFn: ({ pageParam }) =>
-      api.get<ConversationsPage>(
-        `/v1/conversations?limit=50${pageParam ? `&before=${encodeURIComponent(pageParam)}` : ''}`,
-      ),
+      api.get<ConversationPage>(`/v1/conversations?limit=50${pageParam ? `&before=${encodeURIComponent(pageParam)}` : ''}`),
     getNextPageParam: (last) => last.nextBefore,
   });
 
@@ -73,9 +86,7 @@ export const useArchivedConversations = (enabled: boolean) =>
     queryKey: ['conversations', 'archived'] as const,
     initialPageParam: null as string | null,
     queryFn: ({ pageParam }) =>
-      api.get<ConversationsPage>(
-        `/v1/conversations?limit=50&archived=1${pageParam ? `&before=${encodeURIComponent(pageParam)}` : ''}`,
-      ),
+      api.get<ConversationPage>(`/v1/conversations?limit=50&archived=1${pageParam ? `&before=${encodeURIComponent(pageParam)}` : ''}`),
     getNextPageParam: (last) => last.nextBefore,
     enabled,
   });
@@ -130,39 +141,45 @@ export function upsertMessage(matchId: string, msg: Message) {
   });
 }
 
+/** True when this conversation was already in the loaded list. Unread-chat badge moves with it. */
 export function patchConversation(matchId: string, fn: (c: Conversation) => Conversation) {
+  const old = queryClient.getQueryData<ConversationCache>(keys.conversations);
   let found = false;
-  queryClient.setQueryData<ConversationsInfinite>(keys.conversations, (old) => {
-    if (!old?.pages.length) return old;
-    let updated: Conversation | undefined;
-    const pages = old.pages.map((page) => ({
-      ...page,
-      items: page.items.flatMap((c) => {
-        if (c.id !== matchId) return [c];
-        updated = fn(c);
-        return [];
-      }),
-    }));
-    if (!updated) return old;
-    found = true;
-    const first = pages[0]!;
-    pages[0] = { ...first, items: [updated, ...first.items] };
-    return { ...old, pages };
-  });
-  queryClient.setQueryData<Conversation>(keys.conversation(matchId), (old) => (old ? fn(old) : old));
-  // Chat may sit on a page that is not loaded yet — refresh so it can rise to the top.
-  if (!found && queryClient.getQueryData(keys.conversations)) {
-    void queryClient.invalidateQueries({ queryKey: keys.conversations });
+  let unreadDelta = 0;
+  if (old) {
+    const items = old.pages.flatMap((p) => p.items).map((c) => {
+      if (c.id !== matchId) return c;
+      found = true;
+      const next = fn(c);
+      const wasUnread = c.unread > 0 && !c.muted;
+      const isUnread = next.unread > 0 && !next.muted;
+      if (wasUnread !== isUnread) unreadDelta += isUnread ? 1 : -1;
+      return next;
+    });
+    if (found) {
+      items.sort((a, b) => sortTime(b) - sortTime(a));
+      queryClient.setQueryData(keys.conversations, packConversations(old, items));
+      if (unreadDelta) {
+        const badges = useUi.getState().badges;
+        useUi.getState().setBadges({ chats: Math.max(0, badges.chats + unreadDelta) });
+      }
+    }
   }
+  queryClient.setQueryData<Conversation>(keys.conversation(matchId), (cached) => (cached ? fn(cached) : cached));
+  return found;
 }
 
 export function removeConversation(matchId: string) {
-  queryClient.setQueryData<ConversationsInfinite>(keys.conversations, (old) =>
-    old
-      ? { ...old, pages: old.pages.map((page) => ({ ...page, items: page.items.filter((c) => c.id !== matchId) })) }
-      : old,
-  );
+  queryClient.setQueryData<ConversationCache>(keys.conversations, (old) => {
+    if (!old) return old;
+    return packConversations(
+      old,
+      old.pages.flatMap((p) => p.items).filter((c) => c.id !== matchId),
+    );
+  });
 }
+
+const sortTime = (c: Conversation) => new Date(c.lastMessage?.createdAt ?? c.createdAt).getTime();
 
 // ---- the Wall ----
 

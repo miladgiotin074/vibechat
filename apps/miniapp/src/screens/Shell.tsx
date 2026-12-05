@@ -2,7 +2,7 @@ import clsx from 'clsx';
 import { Flame, Megaphone, MessageCircle, User } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { lazy, type ReactNode, Suspense, useEffect } from 'react';
-import { useConversations, useSummary } from '@/api/queries';
+import { useSummary } from '@/api/queries';
 import { type StackEntry, type Tab, useNav } from '@/store/nav';
 import { useUi } from '@/store/ui';
 import { haptic } from '@/telegram/tg';
@@ -57,16 +57,12 @@ export function Shell() {
   const tab = useNav((s) => s.tab);
   const stack = useNav((s) => s.stack);
   const summary = useSummary();
-  const conversations = useConversations();
   const setBadges = useUi((s) => s.setBadges);
 
-  // Badges: from the server summary, then live from socket events.
+  // Badges start from the server (every chat, not only the first page). Live events adjust them after.
   useEffect(() => {
-    if (summary.data) setBadges({ notifications: summary.data.unreadNotifications });
+    if (summary.data) setBadges({ notifications: summary.data.unreadNotifications, chats: summary.data.unreadChats });
   }, [summary.data, setBadges]);
-  useEffect(() => {
-    if (conversations.data) setBadges({ chats: conversations.data.items.filter((c) => c.unread > 0 && !c.muted).length });
-  }, [conversations.data, setBadges]);
 
   return (
     <div className="relative h-full overflow-hidden bg-night">

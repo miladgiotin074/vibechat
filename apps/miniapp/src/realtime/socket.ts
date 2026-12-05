@@ -43,15 +43,15 @@ function handle(ev: ServerEvent) {
       // a system note («… looked at your profile») is addressed to me even though it carries my id
       const mine = m.senderId === me?.id && m.kind !== 'system';
       const visible = openChat === m.matchId;
-      patchConversation(m.matchId, (c) => ({
+      const found = patchConversation(m.matchId, (c) => ({
         ...c,
         lastMessage: { id: m.id, kind: m.kind, preview: m.kind === 'image' ? '📷 عکس' : (m.body ?? ''), senderId: m.senderId, createdAt: m.createdAt },
         unread: mine || visible ? c.unread : c.unread + 1,
       }));
-      if (!queryClient.getQueryData(keys.conversations)) void queryClient.invalidateQueries({ queryKey: keys.conversations });
+      if (!found) void queryClient.invalidateQueries({ queryKey: keys.conversations });
       if (!mine && !visible) {
         haptic.light();
-        ui.setBadges({ chats: ui.badges.chats + 1 });
+        if (!found) ui.setBadges({ chats: ui.badges.chats + 1 });
       }
       break;
     }
