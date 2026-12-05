@@ -7,7 +7,7 @@ import type { Conversation } from '@/api/types';
 import { fa, shortTime } from '@/lib/format';
 import { nav } from '@/store/nav';
 import { useUi } from '@/store/ui';
-import { Avatar, Button, EmptyNote, EmptyState, ErrorState, Loading, ScreenHeader, SectionTitle } from '@/ui/kit';
+import { Avatar, Button, EmptyNote, EmptyState, ErrorState, Loading, ScreenHeader, SectionTitle, Spinner, VerifiedTick } from '@/ui/kit';
 import { Sheet } from '@/ui/Sheet';
 import { TAB_BAR_SPACE } from '../Shell';
 import { PullRefresh } from '@/ui/PullRefresh';
@@ -16,10 +16,10 @@ export function Chats() {
   const q = useConversations();
   const me = useMe().data;
   const typing = useUi((s) => s.typing);
-  const items = q.data?.items ?? [];
+  const items = q.data?.pages.flatMap((page) => page.items) ?? [];
   const fresh = items.filter((c) => !c.lastMessage && c.active);
   const talks = items.filter((c) => c.lastMessage);
-  const archivedCount = q.data?.archivedCount ?? 0;
+  const archivedCount = q.data?.pages[0]?.archivedCount ?? 0;
   const [archive, setArchive] = useState(false);
   const archiveRow = archivedCount ? (
     <button onClick={() => setArchive(true)} className="mx-4 mt-3 flex w-[calc(100%-2rem)] items-center gap-3 rounded-2xl border border-line bg-surface-1 px-4 py-3 text-right">
@@ -32,10 +32,22 @@ export function Chats() {
     </button>
   ) : null;
 
+  const onScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < 500 && q.hasNextPage && !q.isFetchingNextPage) {
+      void q.fetchNextPage();
+    }
+  };
+
   return (
     <div className="flex h-full flex-col">
       <ScreenHeader title="گفتگوها" />
-      <PullRefresh onRefresh={() => q.refetch()} className="no-scrollbar min-h-0 flex-1 overflow-y-auto" style={{ paddingBottom: TAB_BAR_SPACE }}>
+      <PullRefresh
+        onRefresh={() => q.refetch()}
+        className="no-scrollbar min-h-0 flex-1 overflow-y-auto"
+        style={{ paddingBottom: TAB_BAR_SPACE }}
+        onScroll={onScroll}
+      >
         {q.isLoading ? (
           <Loading />
         ) : q.isError ? (
@@ -70,7 +82,10 @@ export function Chats() {
                       className="flex w-[72px] shrink-0 flex-col items-center gap-1.5"
                     >
                       <Avatar src={c.peer?.photo} name={c.peer?.name} size={68} ring online={c.peer?.online} />
-                      <span className="w-full truncate text-center text-[12.5px] font-medium">{c.peer?.name}</span>
+                      <span className="flex w-full items-center justify-center gap-0.5">
+                        <span className="truncate text-center text-[12.5px] font-medium">{c.peer?.name}</span>
+                        {c.peer?.verified ? <VerifiedTick size={12} /> : null}
+                      </span>
                     </motion.button>
                   ))}
                 </div>
@@ -82,6 +97,11 @@ export function Chats() {
                 <ChatRow key={c.id} c={c} meId={me?.id} typing={Date.now() - (typing[c.id] ?? 0) < 4000} />
               ))}
             </ul>
+            {q.isFetchingNextPage ? (
+              <div className="flex justify-center py-4">
+                <Spinner />
+              </div>
+            ) : null}
             {archiveRow}
           </>
         )}
@@ -94,7 +114,15 @@ export function Chats() {
 /** Matches where nobody wrote for two weeks. Saying hello brings one back to the main list. */
 function ArchiveSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
   const q = useArchivedConversations(open);
-  const items = q.data?.items ?? [];
+  const items = q.data?.pages.flatMap((page) => page.items) ?? [];
+
+  const onScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < 240 && q.hasNextPage && !q.isFetchingNextPage) {
+      void q.fetchNextPage();
+    }
+  };
+
   return (
     <Sheet open={open} onClose={onClose} title="مچ‌های بایگانی‌شده">
       <p className="-mt-1 mb-3 text-[12.5px] leading-6 text-muted">این مچ‌ها هنوز سر جاشونن؛ فقط چون کسی پیام نداده، از لیست اصلی کنار رفتن. با اولین پیام برمی‌گردن.</p>
@@ -103,7 +131,7 @@ function ArchiveSheet({ open, onClose }: { open: boolean; onClose: () => void })
       ) : items.length === 0 ? (
         <EmptyNote emoji="🗂" title="بایگانی خالیه" subtitle="مچ‌هایی که دو هفته بی‌پیام بمونن، اینجا میان." />
       ) : (
-        <ul className="-mx-2">
+        <ul className="-mx-2 max-h-[60vh] overflow-y-auto" onScroll={onScroll}>
           {items.map((c) => (
             <li key={c.id}>
               <button
@@ -117,6 +145,7 @@ function ArchiveSheet({ open, onClose }: { open: boolean; onClose: () => void })
                 <span className="min-w-0 flex-1">
                   <span className="flex items-center gap-1.5 text-[15px] font-semibold">
                     <span className="truncate">{c.peer?.name ?? 'کاربر'}</span>
+                    {c.peer?.verified ? <VerifiedTick size={14} /> : null}
                   </span>
                   <span className="block text-[12px] text-muted">یه سلام بده 👋</span>
                 </span>
@@ -124,6 +153,11 @@ function ArchiveSheet({ open, onClose }: { open: boolean; onClose: () => void })
               </button>
             </li>
           ))}
+          {q.isFetchingNextPage ? (
+            <li className="flex justify-center py-3">
+              <Spinner />
+            </li>
+          ) : null}
         </ul>
       )}
     </Sheet>
@@ -141,6 +175,7 @@ function ChatRow({ c, meId, typing }: { c: Conversation; meId?: string; typing: 
         <div className="min-w-0 flex-1 border-b border-line pb-2.5">
           <div className="flex items-center gap-1.5">
             <span className={clsx('truncate text-[15.5px]', unread ? 'font-bold' : 'font-semibold')}>{c.peer?.name ?? 'کاربر'}</span>
+            {c.peer?.verified ? <VerifiedTick size={15} /> : null}
             {c.muted ? <BellOff className="size-3.5 text-faint" /> : null}
             <span className="flex-1" />
             <span className={clsx('shrink-0 text-[11.5px]', unread ? 'text-rose' : 'text-faint')}>{shortTime(c.lastMessage?.createdAt)}</span>

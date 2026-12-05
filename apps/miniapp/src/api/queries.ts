@@ -53,17 +53,30 @@ export const useGate = (enabled: boolean) => useQuery({ queryKey: keys.gate, que
 export const useSummary = () =>
   useQuery({ queryKey: keys.summary, queryFn: () => api.get<Summary>('/v1/notifications/summary'), refetchInterval: 60_000 });
 
+type ConversationsPage = { items: Conversation[]; nextBefore: string | null; archivedCount?: number };
+type ConversationsInfinite = { pages: ConversationsPage[]; pageParams: unknown[] };
+
 export const useConversations = () =>
-  useQuery({
+  useInfiniteQuery({
     queryKey: keys.conversations,
-    queryFn: () => api.get<{ items: Conversation[]; nextBefore: string | null; archivedCount?: number }>('/v1/conversations?limit=50'),
+    initialPageParam: null as string | null,
+    queryFn: ({ pageParam }) =>
+      api.get<ConversationsPage>(
+        `/v1/conversations?limit=50${pageParam ? `&before=${encodeURIComponent(pageParam)}` : ''}`,
+      ),
+    getNextPageParam: (last) => last.nextBefore,
   });
 
 /** Conversations where nobody ever wrote, moved out of the main list after two weeks. */
 export const useArchivedConversations = (enabled: boolean) =>
-  useQuery({
+  useInfiniteQuery({
     queryKey: ['conversations', 'archived'] as const,
-    queryFn: () => api.get<{ items: Conversation[] }>('/v1/conversations?limit=50&archived=1'),
+    initialPageParam: null as string | null,
+    queryFn: ({ pageParam }) =>
+      api.get<ConversationsPage>(
+        `/v1/conversations?limit=50&archived=1${pageParam ? `&before=${encodeURIComponent(pageParam)}` : ''}`,
+      ),
+    getNextPageParam: (last) => last.nextBefore,
     enabled,
   });
 
@@ -118,16 +131,38 @@ export function upsertMessage(matchId: string, msg: Message) {
 }
 
 export function patchConversation(matchId: string, fn: (c: Conversation) => Conversation) {
-  queryClient.setQueryData<{ items: Conversation[]; nextBefore: string | null }>(keys.conversations, (old) => {
-    if (!old) return old;
-    const items = old.items.map((c) => (c.id === matchId ? fn(c) : c));
-    items.sort((a, b) => sortTime(b) - sortTime(a));
-    return { ...old, items };
+  let found = false;
+  queryClient.setQueryData<ConversationsInfinite>(keys.conversations, (old) => {
+    if (!old?.pages.length) return old;
+    let updated: Conversation | undefined;
+    const pages = old.pages.map((page) => ({
+      ...page,
+      items: page.items.flatMap((c) => {
+        if (c.id !== matchId) return [c];
+        updated = fn(c);
+        return [];
+      }),
+    }));
+    if (!updated) return old;
+    found = true;
+    const first = pages[0]!;
+    pages[0] = { ...first, items: [updated, ...first.items] };
+    return { ...old, pages };
   });
   queryClient.setQueryData<Conversation>(keys.conversation(matchId), (old) => (old ? fn(old) : old));
+  // Chat may sit on a page that is not loaded yet — refresh so it can rise to the top.
+  if (!found && queryClient.getQueryData(keys.conversations)) {
+    void queryClient.invalidateQueries({ queryKey: keys.conversations });
+  }
 }
 
-const sortTime = (c: Conversation) => new Date(c.lastMessage?.createdAt ?? c.createdAt).getTime();
+export function removeConversation(matchId: string) {
+  queryClient.setQueryData<ConversationsInfinite>(keys.conversations, (old) =>
+    old
+      ? { ...old, pages: old.pages.map((page) => ({ ...page, items: page.items.filter((c) => c.id !== matchId) })) }
+      : old,
+  );
+}
 
 // ---- the Wall ----
 

@@ -1,6 +1,6 @@
 import { ensureFreshToken, wsUrl } from '@/api/client';
-import { getMe, keys, patchConversation, patchWallPost, queryClient, upsertMessage } from '@/api/queries';
-import type { Conversation, Message } from '@/api/types';
+import { getMe, keys, patchConversation, patchWallPost, queryClient, removeConversation, upsertMessage } from '@/api/queries';
+import type { Message } from '@/api/types';
 import { useUi } from '@/store/ui';
 import { haptic } from '@/telegram/tg';
 
@@ -62,9 +62,7 @@ function handle(ev: ServerEvent) {
       ui.setTyping(ev.data.matchId);
       break;
     case 'match.removed':
-      queryClient.setQueryData<{ items: Conversation[] }>(keys.conversations, (old) =>
-        old ? { ...old, items: old.items.filter((c) => c.id !== ev.data.matchId) } : old,
-      );
+      removeConversation(ev.data.matchId);
       break;
     case 'notification':
       ui.setBadges({ notifications: ui.badges.notifications + 1 });
