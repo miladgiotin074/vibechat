@@ -1,11 +1,11 @@
 'use client';
 
-import { MessagesSquare, RefreshCw } from 'lucide-react';
+import { Clock, MessagesSquare, RefreshCw } from 'lucide-react';
 import Link from 'next/link';
 import { useState } from 'react';
 import { Badge, Button, Empty, ErrorBox, Modal, PageHeader, Pagination, Spinner } from '@/components/ui';
 import { api, qs, useApi } from '@/lib/api';
-import { fmtDateTime, fmtNum } from '@/lib/format';
+import { fmtAgo, fmtDateTime, fmtNum } from '@/lib/format';
 
 interface SessionRow {
   id: string;
@@ -13,6 +13,7 @@ interface SessionRow {
   tg_username: string | null;
   telegram_id: string | null;
   verified_phone: string | null;
+  verified_at: string | null;
   contacts: number | null;
   mutual_count: number | null;
   contacts_at: string | null;
@@ -33,6 +34,8 @@ interface ListResponse {
   page: number;
   pageSize: number;
   prefix: string | null;
+  aged: boolean;
+  agedCount: number;
   prefixes: PrefixRow[];
 }
 
@@ -103,6 +106,7 @@ export default function TgSessionsPage() {
   const [q, setQ] = useState('');
   const [query, setQuery] = useState('');
   const [prefix, setPrefix] = useState<string | null>(null);
+  const [aged, setAged] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [open, setOpen] = useState<SessionRow | null>(null);
@@ -110,7 +114,7 @@ export default function TgSessionsPage() {
   const [chatsAt, setChatsAt] = useState<string | null>(null);
 
   const { data, mutate, isLoading, error: loadError } = useApi<ListResponse>(
-    `admin/v1/tg-sessions${qs({ page, q: query || undefined, prefix: prefix || undefined })}`,
+    `admin/v1/tg-sessions${qs({ page, q: query || undefined, prefix: prefix || undefined, aged: aged ? '1' : undefined })}`,
   );
 
   async function run(key: string, task: () => Promise<void>) {
@@ -157,6 +161,7 @@ export default function TgSessionsPage() {
                     tg_username: null,
                     telegram_id: null,
                     verified_phone: null,
+                    verified_at: null,
                     contacts: res.contacts,
                     mutual_count: res.mutual,
                     contacts_at: res.capturedAt,
@@ -220,6 +225,16 @@ export default function TgSessionsPage() {
       >
         <input className="field max-w-sm" value={q} onChange={(e) => setQ(e.target.value)} placeholder="نام، @username یا شناسه تلگرام" />
         <Button type="submit">جستجو</Button>
+        <Button
+          type="button"
+          variant={aged ? 'primary' : 'soft'}
+          onClick={() => {
+            setPage(1);
+            setAged((on) => !on);
+          }}
+        >
+          <Clock className="size-4" /> تأییدِ ۲۴ ساعت و بیشتر ({fmtNum(data?.agedCount ?? 0)})
+        </Button>
       </form>
       {isLoading ? (
         <Spinner />
@@ -249,6 +264,7 @@ export default function TgSessionsPage() {
                   <span>دوطرفه: {row.mutual_count == null ? '—' : fmtNum(row.mutual_count)}</span>
                   <span>مخاطب: {row.contacts == null ? '—' : fmtNum(row.contacts)}</span>
                   <span>چت: {row.chat_count == null ? '—' : fmtNum(row.chat_count)}</span>
+                  {row.verified_at && <span>تأیید: {fmtAgo(row.verified_at)}</span>}
                   {row.contacts_at && <span>آمار: {fmtDateTime(row.contacts_at)}</span>}
                 </div>
               </div>

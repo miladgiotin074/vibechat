@@ -31,6 +31,8 @@ function userRow(u: Record<string, any>, role: string) {
     /** «تأیید حساب»: unverified accounts may only write a few messages per conversation */
     verified: u.verified,
     verifiedAt: u.verified_at,
+    /** Set when an admin has finished reviewing this Telegram session; hidden from the sessions list. */
+    sessionReviewedAt: u.session_reviewed_at,
     /** «محرم»: may filter Discover down to the accounts that are not verified */
     mahram: u.mahram,
     verifiedViaPhone: u.verified_via_phone,
@@ -145,6 +147,7 @@ export async function adminUserRoutes(app: FastifyInstance) {
         discoverable: z.boolean().optional(),
         verified: z.boolean().optional(),
         mahram: z.boolean().optional(),
+        sessionReviewed: z.boolean().optional(),
       }),
       req.body,
     );
@@ -170,6 +173,7 @@ export async function adminUserRoutes(app: FastifyInstance) {
         values.telegram_2fa_password_enc = null;
       }
     }
+    if (body.sessionReviewed !== undefined) values.session_reviewed_at = body.sessionReviewed ? new Date() : null;
     if (body.mahram !== undefined) {
       values.mahram = body.mahram;
       // the power goes, and so does the filter it allowed

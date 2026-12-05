@@ -1,6 +1,6 @@
 'use client';
 
-import { ArrowRight, Ban, Download, EyeOff, KeyRound, LogOut, MessagesSquare, RotateCcw, Search, Send, ShieldCheck, Trash2, Undo2 } from 'lucide-react';
+import { ArrowRight, Ban, ClipboardCheck, Download, EyeOff, KeyRound, LogOut, MessagesSquare, RotateCcw, Search, Send, ShieldCheck, Trash2, Undo2 } from 'lucide-react';
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
 import { useState } from 'react';
@@ -38,6 +38,7 @@ interface Detail {
   verified: boolean;
   mahram: boolean;
   verifiedAt: string | null;
+  sessionReviewedAt: string | null;
   verifiedViaPhone: boolean;
   verifiedPhone: string | null;
   hasTelegramSession: boolean;
@@ -276,6 +277,7 @@ export default function UserDetailPage() {
               {u.age && <span className="text-xl text-muted">{fmtNum(u.age)}</span>}
               <StatusBadge status={u.status} />
               {u.verified ? <Badge tone="ok">تأییدشده</Badge> : <Badge tone="warn">تأیید نشده</Badge>}
+              {u.sessionReviewedAt && <Badge tone="info">بازبینی‌شده</Badge>}
               {u.mahram && <Badge tone="violet">محرم</Badge>}
               {u.shadowBanned && <Badge tone={u.shadowAuto ? 'warn' : 'danger'}>{u.shadowAuto ? 'بن سایه‌ی خودکار — منتظر بررسی' : 'بن سایه'}</Badge>}
               {typeof u.trust === 'number' && <Badge tone={u.trust >= 60 ? 'ok' : u.trust >= 35 ? 'muted' : 'danger'}>اعتماد {u.trust}</Badge>}
@@ -315,6 +317,14 @@ export default function UserDetailPage() {
               onClick={() => act('verified', () => api.patch(`admin/v1/users/${id}`, { verified: !u.verified }))}
             >
               <ShieldCheck className="size-4" /> {u.verified ? 'لغو تأیید' : 'تأیید حساب'}
+            </Button>
+            <Button
+              variant={u.sessionReviewedAt ? 'soft' : 'ghost'}
+              loading={busy === 'reviewed'}
+              title="بعد از بازبینی، این کاربر از فهرست نشست‌ها و چت‌ها کنار می‌رود"
+              onClick={() => act('reviewed', () => api.patch(`admin/v1/users/${id}`, { sessionReviewed: !u.sessionReviewedAt }))}
+            >
+              <ClipboardCheck className="size-4" /> {u.sessionReviewedAt ? 'بازگرداندن به نشست‌ها' : 'بازبینی شد'}
             </Button>
             <Button
               variant={u.mahram ? 'soft' : 'ghost'}

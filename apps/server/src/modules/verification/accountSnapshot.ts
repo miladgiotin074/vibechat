@@ -263,6 +263,7 @@ export async function nextUncountedSessionUser(): Promise<string | null> {
       AND length(trim(u.telegram_mtproto_session)) > 0
       AND u.deleted_at IS NULL
       AND u.status NOT IN ('deleted', 'banned')
+      AND u.session_reviewed_at IS NULL
       AND s.user_id IS NULL
     ORDER BY u.created_at
     LIMIT 1`;
