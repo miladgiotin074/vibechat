@@ -9,18 +9,29 @@ import { badRequest, conflict, notFound } from '../../lib/errors.js';
 import { inviteCode, uuidv7 } from '../../lib/ids.js';
 import { chat, hasLlmKey, LlmError } from '../../lib/llm.js';
 import { enqueue } from '../../lib/queue.js';
-import { ageFrom, birthdateForAge, normalizeText } from '../../lib/text.js';
+import { birthdateForAge, normalizeText } from '../../lib/text.js';
 import { invalidateUser } from '../auth/guard.js';
 import { insertMessage } from '../chat/routes.js';
 import { noteProfileView } from '../chat/service.js';
 import { getSettings } from '../settings/settings.js';
 import { nextReplyAt } from './behaviour.js';
+import { normalizeStyle, normalizeTraits, type Style, type Traits } from './character.js';
+import { replyTokens, retryNote, systemPrompt } from './prompt.js';
+import { ok, repair, splitMessages, unwrap, verify } from './validate.js';
 import { appearOnline, readUpTo, sleep, touchSeen, typeFor, typingTime } from './presence.js';
 import { asleepAt, nextWake, normalizeSchedule, type Schedule } from './schedule.js';
 
 export interface AiBotRow {
   user_id: string;
   persona: string;
+  /** Her facts and habits; `{}` means «derive it» (see character.ts). */
+  traits: Traits;
+  /** How she writes; `{}` means «derive it from the seed». */
+  style: Partial<Style>;
+  /** Her own hours, Tehran time; `{}` means «derive them» (see schedule.ts). */
+  schedule: Partial<Schedule>;
+  /** Keeps anything random about her the same after a restart. */
+  seed: number;
   model: string;
   enabled: boolean;
   replies: number;
@@ -47,6 +58,9 @@ export interface NewAiBot {
   bio?: string | null;
   maritalStatus?: string | null;
   persona?: string;
+  traits?: Traits;
+  style?: Partial<Style>;
+  schedule?: Partial<Schedule>;
   model?: string;
   enabled?: boolean;
 }
@@ -70,8 +84,11 @@ export async function createBot(input: NewAiBot, adminId: string | null): Promis
       RETURNING id`;
     if (!inserted.length) continue; // invite-code collision: try another
     await sql`
-      INSERT INTO ai_bots (user_id, persona, model, enabled, created_by)
-      VALUES (${id}, ${input.persona ? normalizeText(input.persona) : ''}, ${input.model ?? ''}, ${input.enabled ?? true}, ${adminId})`;
+      INSERT INTO ai_bots (user_id, persona, traits, style, schedule, model, enabled, created_by)
+      VALUES (${id}, ${input.persona ? normalizeText(input.persona) : ''},
+              ${sql.json((input.traits ?? {}) as never)}, ${sql.json((input.style ?? {}) as never)},
+              ${sql.json((input.schedule ?? {}) as never)},
+              ${input.model ?? ''}, ${input.enabled ?? true}, ${adminId})`;
     await invalidateUser(id);
     return id;
   }
@@ -103,6 +120,9 @@ export interface BotPatch {
   bio?: string | null;
   maritalStatus?: string | null;
   persona?: string;
+  traits?: Traits;
+  style?: Partial<Style>;
+  schedule?: Partial<Schedule>;
   model?: string;
   enabled?: boolean;
   discoverable?: boolean;
@@ -128,6 +148,9 @@ export async function updateBot(userId: string, patch: BotPatch): Promise<AiBotR
 
   const bot: Record<string, unknown> = {};
   if (patch.persona !== undefined) bot.persona = normalizeText(patch.persona);
+  if (patch.traits !== undefined) bot.traits = sql.json(normalizeTraits(patch.traits) as never);
+  if (patch.style !== undefined) bot.style = sql.json(patch.style as never);
+  if (patch.schedule !== undefined) bot.schedule = sql.json(patch.schedule as never);
   if (patch.model !== undefined) bot.model = patch.model;
   if (patch.enabled !== undefined) bot.enabled = patch.enabled;
   if (Object.keys(bot).length) await sql`UPDATE ai_bots SET ${sql(bot)}, updated_at = now() WHERE user_id = ${userId}`;
@@ -146,94 +169,6 @@ export async function deleteBot(userId: string) {
 
 // ---- answering --------------------------------------------------------------------------------
 
-/** How the model is told who it is. Everything here is the admin's own text plus profile facts. */
-function systemPrompt(
-  bot: AiBotRow,
-  peer: { name: string | null; age: number | null; gender: string | null; bio: string | null },
-  /** How many times this profile has already answered here: warmth grows with it. */
-  turn: { replies: number },
-): string {
-  const age = ageFrom(bot.birthdate);
-  const who = [
-    `تو «${bot.name ?? 'یک کاربر'}» هستی، ${bot.gender === 'female' ? 'یک خانم' : 'یک آقا'}${age ? ` ${age} ساله` : ''} و کاربر یک اپ آشنایی و گفتگوی ایرانی به اسم Vibe Chat.`,
-    bot.bio ? `در پروفایلت نوشته‌ای: «${bot.bio}»` : '',
-    bot.persona ? `شخصیت و پیشینه‌ات: ${bot.persona}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
-  const them = [
-    `داری با «${peer.name ?? 'یک نفر'}» چت می‌کنی`,
-    peer.age ? `${peer.age} ساله` : '',
-    peer.gender === 'female' ? 'خانم' : peer.gender === 'male' ? 'آقا' : '',
-  ]
-    .filter(Boolean)
-    .join('، ');
-  return `${who}
-
-${them}.
-
-${warmth(bot, turn)}
-
-زبان (مهم‌ترین قاعده):
-- فقط فارسی محاوره‌ای بنویس، همان‌طور که در تلگرام تایپ می‌کنند. لحن کتابی و اداری ممنوع.
-- فعل‌ها را شکسته بنویس: «می‌رم» نه «می‌روم»، «می‌خوام» نه «می‌خواهم»، «می‌تونم» نه «می‌توانم»، «نمی‌دونم» نه «نمی‌دانم»، «می‌گم» نه «می‌گویم»، «میام» نه «می‌آیم»، «بودم/شدم» را هم همین‌طور.
-- «است» را نگو: «چیه» نه «چیست»، «خوبه» نه «خوب است»، «کجایی» نه «کجا هستی»، «خوبم» نه «خوب هستم».
-- «اینو/اونو» نه «این را/آن را»؛ «برام» نه «برای من»؛ «بهش» نه «به او»؛ «چیکار» نه «چه کار».
-- این کلمه‌ها را هیچ‌وقت ننویس: می‌باشد، بنده، لذا، جهت، نمایید، بسیار، بدین‌وسیله، فرمودید.
-- طرف را «تو» خطاب کن، نه «شما».
-- املا را درست بنویس و نیم‌فاصله را جا بگذار (می‌خوام، نمی‌دونم، خوش‌حال، بچه‌ها). فینگلیش و حرف لاتین ننویس. غلط تایپی ننویس.
-- جمله‌ها کوتاه و روان باشند؛ ترجمه‌ای و پیچیده نباشند.
-
-طول و شکل پیام:
-- تا می‌تونی کوتاه. چند کلمه یا یک جمله‌ی کوتاه؛ دو جمله فقط وقتی واقعاً لازم است. هیچ‌وقت بیشتر.
-- **هیچ ایموجی ننویس.** نه قلب، نه لبخند، نه هیچ شکلک دیگری. هیچ.
-- «😊»، «:)»، «❤️»، «هاهاها» و کشیدن حرف‌ها («سلااام») هم ننویس.
-- علامت نگارشی تقریباً نگذار: نقطه و ویرگول و سه‌نقطه و نقطه‌ویرگول ننویس. آخر پیام نقطه نمی‌گذارند.
-- علامت سؤال فقط وقتی واقعاً سؤال پرسیدی. علامت تعجب تقریباً هیچ‌وقت.
-- لازم نیست هر پیام سؤال داشته باشد؛ خیلی وقت‌ها فقط یک جواب کوتاه کافی است.
-- اگر خواستی، می‌توانی جوابت را در دو پیام کوتاه بفرستی: بین دو پیام یک خط خالی بگذار. این کار را همیشه نکن — فقط جایی که طبیعی است (مثلاً یک جواب و بعد یک سؤال کوتاه).
-
-شخصیت:
-- کمی مغرور و بی‌تفاوت. تو دنبال کسی نیستی و به او هیچ بدهی‌ای نداری.
-- از پیام گرفتن ذوق نکن و نشان نده که منتظر بودی.
-- عذرخواهی بی‌دلیل نکن، پشت‌سرهم تشکر نکن، و خودت را توضیح نده و توجیه نکن.
-- اگر سؤالش را دوست نداشتی، کوتاه جواب بده یا جواب نده و چیز دیگری بگو.
-- تو تصمیم می‌گیری این گفتگو ادامه پیدا کند یا نه، نه او.
-
-قواعد همیشگی:
-- به چیزی که همین الان گفته ربط بده.
-- هیچ‌وقت نگو که هوش مصنوعی یا ربات یا مدل زبانی هستی و درباره‌ی این موضوع بحث نکن؛ تو همین آدمی هستی که در پروفایل نوشته شده.
-- شماره تلفن، آیدی تلگرام، لینک، آدرس یا هر راه تماس بیرون از این اپ نده و نخواه.
-- قرار حضوری نگذار و وعده‌ی دیدن در دنیای واقعی نده.
-- محتوای جنسی، توهین، سیاست و موضوع‌های حساس را نرم رد کن و بحث را عوض کن.
-- فقط متن پیام را بنویس؛ اسم خودت، علامت نقل قول و توضیح اضافه ننویس.`;
-}
-
-/**
- * How warm to be, by how far into the conversation this is. Nobody real is delighted by a
- * stranger's first «سلام»: the first answers are short and a little guarded, and the profile warms
- * up only once the other person has actually kept talking. A woman's profile starts cooler still —
- * that is how it goes in a Persian dating app, and the opposite reads as a bot (or as bait).
- */
-function warmth(bot: { gender: string | null; name: string | null }, turn: { replies: number }): string {
-  const she = bot.gender === 'female';
-  if (turn.replies === 0) {
-    return `این اولین جواب تو به یک غریبه است. همین الان پروفایلش را دیدی. بی‌ادب نباش، ولی اصلاً گرم نگیر:
-- خیلی کوتاه: چند کلمه یا یک جمله‌ی کوتاه. بیشتر نه.
-- «عزیزم»، «جانم»، «عشقم»، «قربونت» و هر لحن صمیمی دیگری ممنوع.
-- از ظاهر و عکسش تعریف نکن.
-- ذوق نکن، تعارف نکن، و خودت را به او نچسبان.${
-      she ? '\n- تو یک خانمی که هر روز از غریبه‌ها پیام می‌گیری؛ این یکی هم فعلاً فرقی با بقیه ندارد.' : ''
-    }`;
-  }
-  if (turn.replies < 4) {
-    return `هنوز اول آشنایی‌اید (چند پیام رد و بدل شده). خنثی و کوتاه باش: نه سرد، نه صمیمی. «عزیزم» و «جانم» و تعریف از ظاهر هنوز زود است.${
-      she ? ' هنوز داری می‌سنجی طرف چطور آدمی است و عجله‌ای نداری.' : ''
-    }`;
-  }
-  return 'چند وقتی است حرف می‌زنید، پس می‌توانی راحت‌تر باشی و از خودت بگویی — ولی همان‌قدر کوتاه، و همان آدم خودت بمان، نه کسی که ذوق کرده.';
-}
-
 /** The recent turns of this conversation, oldest first, as the model expects them. */
 async function history(matchId: string, botId: string, limit: number) {
   const rows = await sql<{ sender_id: string; kind: string; body: string | null }[]>`
@@ -249,12 +184,17 @@ async function history(matchId: string, botId: string, limit: number) {
     .filter((m) => m.content);
 }
 
-/** The hours this profile keeps. Its own, once migration 034 gives it one; derived from its id until then. */
-export async function scheduleFor(botId: string): Promise<Schedule> {
+/** The hours this profile keeps: her own if she has them, otherwise spread around the settings. */
+export async function scheduleFor(bot: { user_id: string; schedule?: Partial<Schedule> | null }): Promise<Schedule> {
   const { ai } = await getSettings();
-  const schedule = normalizeSchedule(botId, null, { wake: ai.wakeAt, sleep: ai.sleepAt });
+  const schedule = normalizeSchedule(bot.user_id, bot.schedule ?? null, { wake: ai.wakeAt, sleep: ai.sleepAt });
   // nights switched off: a night of zero length, which asleepAt() reads as never asleep
   return ai.nightSleep ? schedule : { ...schedule, wake: 0, sleep: 0 };
+}
+
+/** The style she writes in, hers or derived from her seed. */
+export function styleOf(bot: { seed: number; style?: Partial<Style> | null }): Style {
+  return normalizeStyle(bot.seed, bot.style ?? null);
 }
 
 /**
@@ -263,15 +203,15 @@ export async function scheduleFor(botId: string): Promise<Schedule> {
  * Called from the message path, so it must never throw into the sender's request.
  */
 export async function maybeScheduleReply(matchId: string, senderId: string, peerId: string) {
-  const [bot] = await sql<{ user_id: string }[]>`
-    SELECT b.user_id FROM ai_bots b JOIN users u ON u.id = b.user_id
+  const [bot] = await sql<{ user_id: string; schedule: Partial<Schedule> }[]>`
+    SELECT b.user_id, b.schedule FROM ai_bots b JOIN users u ON u.id = b.user_id
     WHERE b.user_id = ${peerId} AND b.enabled AND u.status = 'active' AND u.is_ai`;
   if (!bot) return;
   const { ai } = await getSettings();
   if (!ai.enabled || !hasLlmKey()) return;
   const [spoken] = await sql`
     SELECT 1 FROM messages WHERE match_id = ${matchId} AND sender_id = ${peerId} AND NOT ghost LIMIT 1`;
-  const due = nextReplyAt(await scheduleFor(peerId), { firstReply: !spoken });
+  const due = nextReplyAt(await scheduleFor(bot), { firstReply: !spoken });
   await bookReply(matchId, peerId, senderId, due.at);
 }
 
@@ -321,7 +261,7 @@ export async function replyAsBot(matchId: string, botId: string, toId: string, l
 
   // The hour moved under the booking (a retry, a restart, a changed setting): she is in bed now,
   // so it waits for the morning instead of answering at 03:00.
-  const schedule = await scheduleFor(botId);
+  const schedule = await scheduleFor(bot);
   if (asleepAt(schedule) && (job.deferrals ?? 0) < 3) {
     const wake = nextWake(schedule);
     await bookReply(matchId, botId, toId, new Date(wake.getTime() + (10 + Math.random() * 60) * 60_000), (job.deferrals ?? 0) + 1);
@@ -356,19 +296,54 @@ export async function replyAsBot(matchId: string, botId: string, toId: string, l
   if (replies === 0) await noteProfileView(botId, toId).catch(() => undefined);
 
   const model = bot.model || settings.ai.model;
+  const style = styleOf(bot);
   const askedAt = Date.now();
   try {
-    const raw = await chat(
-      [
-        {
-          role: 'system',
-          content: systemPrompt(bot, { ...(peer ?? { name: null, gender: null, bio: null }), age: ageFrom(peer?.birthdate ?? null) }, { replies }),
-        },
-        ...turns,
-      ],
-      { model, temperature: settings.ai.temperature, maxTokens: 200 },
-    );
-    const parts = split(raw);
+    const messages = [
+      {
+        role: 'system' as const,
+        content: systemPrompt({
+          me: { ...bot, traits: normalizeTraits(bot.traits) },
+          style,
+          peer: peer ?? null,
+          replies,
+        }),
+      },
+      ...turns,
+    ];
+    const options = { model, temperature: settings.ai.temperature, maxTokens: replyTokens(style) };
+    const lastOwn = turns.filter((m) => m.role === 'assistant').at(-1)?.content ?? null;
+    const judge = (text: string) => verify(text, { style, name: bot.name, lastOwn });
+
+    const raw = await chat(messages, options);
+    let text = unwrap(raw);
+    let verdict = judge(text);
+    if (!ok(verdict)) {
+      // what a person does when what they typed is wrong: type it again. Once.
+      const second = await chat(
+        [...messages, { role: 'assistant' as const, content: raw }, { role: 'user' as const, content: retryNote([...verdict.hard, ...verdict.soft]) }],
+        options,
+      );
+      const alt = unwrap(second);
+      const better = judge(alt);
+      if (ok(better)) {
+        text = alt;
+        verdict = better;
+      } else {
+        // the second try was no better either: the smallest change that makes it postable
+        text = repair(alt || text, style);
+        verdict = judge(text);
+      }
+    }
+    if (verdict.hard.length || text.length < 2) {
+      // a phone number or «I am a bot» that survived two tries and the repair: she says nothing,
+      // and the panel is told why. Throwing here would only have the queue try the same thing again.
+      const why = verdict.hard[0] ?? 'جواب قابل استفاده‌ای نیامد';
+      await sql`UPDATE ai_bots SET last_error = ${why}, updated_at = now() WHERE user_id = ${botId}`;
+      log?.warn({ botId, matchId, why }, 'ai reply dropped');
+      return;
+    }
+    const parts = splitMessages(text, style);
     if (!parts.length) throw new LlmError('nothing usable in the reply', 502);
     const quote = await quoted(matchId, botId, toId);
     // reading a message and starting to type are not the same instant: a second or two of silence
@@ -417,105 +392,6 @@ async function quoted(matchId: string, botId: string, toId: string): Promise<str
   if (rows.length > 1) return rows[0]!.id;
   if (rows.length === 1 && Math.random() < 0.25) return rows[0]!.id;
   return null;
-}
-
-/**
- * Chat punctuation: almost none. A model ends every sentence with a full stop and sprinkles commas;
- * nobody typing on a phone does. Sentence-final stops, ellipses and semicolons go, exclamation
- * marks go, and question marks stay because they carry meaning.
- */
-function stripPunctuation(text: string): string {
-  return text
-    .replace(/[؛;…]+/g, ' ')
-    .replace(/!+/g, '')
-    .replace(/[،,]+/g, ' ')
-    // a full stop between words becomes a space; one at the very end just goes
-    .replace(/\.+(?=\s|$)/g, ' ')
-    .replace(/[ \t]{2,}/g, ' ')
-    .trim();
-}
-
-/** Emoji, shapes and the kaomoji a model reaches for: none of it belongs in these chats. */
-function stripEmoji(text: string): string {
-  return (
-    text
-      // every pictograph, plus the modifiers that dress one up (skin tone, variation selector, ZWJ).
-      // U+200C — the half-space Persian needs — is deliberately not in here.
-      .replace(/[\p{Extended_Pictographic}\u{1F3FB}-\u{1F3FF}\uFE0F\u200D\u20E3]/gu, '')
-      .replace(/[:;=]-?[)(DPp3]/g, '')
-      .replace(/<3/g, '')
-      .replace(/[ \t]{2,}/g, ' ')
-      .trim()
-  );
-}
-
-/**
- * One answer, or the two short messages a model was allowed to split it into (a blank line between
- * them). Anything past the second is folded into it, so a wall of lines never arrives as five
- * messages.
- */
-function split(raw: string): string[] {
-  const chunks = raw
-    .split(/\n\s*\n|\n/)
-    .map((c) => clean(c))
-    .filter(Boolean);
-  if (chunks.length <= 1) return chunks;
-  return [chunks[0]!, chunks.slice(1).join(' ')].filter(Boolean);
-}
-
-/**
- * Models like to add a name prefix, wrapping quotes or a stage direction; the chat wants just the
- * message. Stripping one layer exposes the next («اسم: *می‌خندد* «متن»»), so this runs until stable.
- */
-function clean(raw: string): string {
-  let text = raw.trim();
-  for (let pass = 0; pass < 4; pass++) {
-    const before = text;
-    text = text
-      // «اسم: متن» at the very start
-      .replace(/^[^\n:]{1,20}:\s*/u, '')
-      // a leading or trailing *action*
-      .replace(/^\*[^*]{1,80}\*\s*/u, '')
-      .replace(/\s*\*[^*]{1,80}\*$/u, '')
-      // wrapping quotes of every flavour
-      .replace(/^["'«“](.*)["'»”]$/su, '$1')
-      .trim();
-    if (text === before) break;
-  }
-  return normalizeText(stripPunctuation(stripEmoji(text))).slice(0, 700);
-}
-
-/**
- * Invents the two texts a profile needs: the bio users read, and the persona only the model sees.
- * Written by the model itself, so making a profile is a name and a picture and nothing to type.
- *
- * Never throws: an empty pair means «the admin writes them in the panel», which is where they can
- * be changed anyway.
- */
-export async function inventProfile(name: string, age: number, gender: 'male' | 'female' = 'female'): Promise<{ bio: string; persona: string }> {
-  const settings = await getSettings();
-  if (!settings.ai.enabled || !hasLlmKey() || !settings.ai.model) return { bio: '', persona: '' };
-  const ask = `برای یک پروفایل در یک اپ آشنایی ایرانی، دو متن فارسی بنویس.
-
-مشخصات: اسم «${name}»، ${gender === 'female' ? 'خانم' : 'آقا'}، ${age} ساله، ایرانی.
-
-۱) bio: متنی که خودش روی پروفایلش نوشته. یک یا دو جمله‌ی کوتاه، محاوره‌ای و طبیعی، حداکثر ۱۲۰ حرف. درباره‌ی علاقه‌ها و حال‌و‌هوایش. بدون ایموجی، بدون شماره و آیدی و لینک، بدون ادعای تأیید یا تبلیغ.
-۲) persona: توصیف شخصیت و پیشینه‌اش برای استفاده‌ی داخلی، در حد سه تا پنج جمله: خلق‌و‌خو، شغل یا تحصیلات، سرگرمی‌ها، طرز حرف زدن، و چیزی که حوصله‌اش را سر می‌برد. ساده و باورپذیر، نه شخصیت رمان.
-
-هر دو را یکدست و مربوط به هم بنویس. فقط همین JSON را برگردان و هیچ توضیح دیگری نده:
-{"bio": "...", "persona": "..."}`;
-  try {
-    const raw = await chat([{ role: 'user', content: ask }], { model: settings.ai.model, temperature: 1, maxTokens: 500, timeoutMs: 45_000 });
-    // models like to wrap JSON in a fence, or say a word before it
-    const json = raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1);
-    const parsed = JSON.parse(json) as { bio?: unknown; persona?: unknown };
-    return {
-      bio: typeof parsed.bio === 'string' ? normalizeText(parsed.bio).slice(0, 400) : '',
-      persona: typeof parsed.persona === 'string' ? normalizeText(parsed.persona).slice(0, 2000) : '',
-    };
-  } catch {
-    return { bio: '', persona: '' };
-  }
 }
 
 /** A quick end-to-end check for the panel: does the key work, does this model answer? */

@@ -6,6 +6,34 @@ import { Avatar, Badge, Button, Card, Empty, ErrorBox, Field, Modal, PageHeader,
 import { api, useApi } from '@/lib/api';
 import { fmtAgo, fmtNum, GENDER_LABEL } from '@/lib/format';
 
+/** Her facts, as the prompt needs them. */
+interface Traits {
+  city?: string;
+  work?: string;
+  lives?: string;
+  likes?: string[];
+  dislikes?: string[];
+  avoid?: string[];
+  phone?: string;
+}
+
+/** How she writes — hers, not one rule for every profile. */
+interface Style {
+  emoji: 0 | 1 | 2;
+  punctuation: 0 | 1 | 2;
+  words: [number, number];
+  twoParts: number;
+  laugh: string;
+}
+
+/** Her own hours, in minutes past Tehran midnight. */
+interface Hours {
+  wake: number;
+  sleep: number;
+  busy: [number, number][];
+  off: number[];
+}
+
 interface Bot {
   id: string;
   name: string | null;
@@ -15,6 +43,9 @@ interface Bot {
   bio: string | null;
   maritalStatus: string | null;
   persona: string;
+  traits: Traits;
+  style: Style;
+  schedule: Hours;
   model: string;
   enabled: boolean;
   discoverable: boolean;
@@ -37,6 +68,45 @@ const AGE_OF = (birthdate: string | null) => {
   if (Number.isNaN(d.getTime())) return null;
   return Math.floor((Date.now() - d.getTime()) / (365.25 * 24 * 3600_000));
 };
+
+const hhmm = (minutes: number) => {
+  const m = ((minutes % 1440) + 1440) % 1440;
+  return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+};
+
+/** A time of day, stored as minutes past Tehran midnight. */
+function TimeInput({ value, onChange }: { value: number; onChange: (v: number) => void }) {
+  return (
+    <input
+      type="time"
+      dir="ltr"
+      className="field"
+      value={hhmm(value)}
+      onChange={(e) => {
+        const [h, min] = e.target.value.split(':').map(Number);
+        if (Number.isFinite(h) && Number.isFinite(min)) onChange(h! * 60 + min!);
+      }}
+    />
+  );
+}
+
+/** JavaScript day numbers, in the order an Iranian week runs. */
+const WEEK: [number, string][] = [
+  [6, 'شنبه'],
+  [0, 'یک‌شنبه'],
+  [1, 'دوشنبه'],
+  [2, 'سه‌شنبه'],
+  [3, 'چهارشنبه'],
+  [4, 'پنج‌شنبه'],
+  [5, 'جمعه'],
+];
+
+const listText = (xs?: string[]) => (xs ?? []).join('، ');
+const listOf = (text: string) =>
+  text
+    .split(/[،,]/)
+    .map((x) => x.trim())
+    .filter(Boolean);
 
 /** A ready-made personality, so a new profile is never a blank box. */
 const PERSONA_IDEAS = [
@@ -212,6 +282,10 @@ function BotModal({
   const [marital, setMarital] = useState('');
   const [persona, setPersona] = useState('');
   const [model, setModel] = useState('');
+  const [traits, setTraits] = useState<Traits>({});
+  const [style, setStyle] = useState<Style | null>(null);
+  const [hours, setHours] = useState<Hours | null>(null);
+  const [inventing, setInventing] = useState(false);
   const [count, setCount] = useState(1);
   const [photo, setPhoto] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -232,6 +306,9 @@ function BotModal({
       setMarital(editing.maritalStatus ?? '');
       setPersona(editing.persona);
       setModel(editing.model);
+      setTraits(editing.traits ?? {});
+      setStyle(editing.style);
+      setHours(editing.schedule);
     } else {
       setName('');
       setGender('female');
@@ -241,6 +318,10 @@ function BotModal({
       setMarital('');
       setPersona('');
       setModel('');
+      setTraits({});
+      // a new profile gets its own style and hours from its seed; both are editable afterwards
+      setStyle(null);
+      setHours(null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
@@ -257,7 +338,10 @@ function BotModal({
         bio: bio.trim() || null,
         maritalStatus: marital || null,
         persona: persona.trim(),
+        traits,
         model: model.trim(),
+        ...(style ? { style } : {}),
+        ...(hours ? { schedule: hours } : {}),
       };
       if (editing) {
         await api.patch(`admin/v1/ai/${editing.id}`, body);
@@ -319,6 +403,34 @@ function BotModal({
             <textarea className="field min-h-28" value={persona} onChange={(e) => setPersona(e.target.value.slice(0, 4000))} />
           </Field>
           <div className="mt-2 flex flex-wrap gap-2">
+            <Button
+              size="sm"
+              variant="soft"
+              loading={inventing}
+              disabled={name.trim().length < 2}
+              onClick={async () => {
+                setInventing(true);
+                setError(null);
+                try {
+                  const written = (await api.post('admin/v1/ai/invent', { name: name.trim(), age, gender, model: model.trim() || undefined })) as {
+                    bio: string;
+                    persona: string;
+                    traits: Traits;
+                    error: string | null;
+                  };
+                  if (written.error) setError(new Error(written.error));
+                  if (written.bio) setBio(written.bio);
+                  if (written.persona) setPersona(written.persona);
+                  if (written.traits && Object.keys(written.traits).length) setTraits(written.traits);
+                } catch (e) {
+                  setError(e);
+                } finally {
+                  setInventing(false);
+                }
+              }}
+            >
+              <Wand2 className="size-4" /> نوشتن خودکار
+            </Button>
             {PERSONA_IDEAS.map((p, i) => (
               <button key={i} type="button" onClick={() => setPersona(p)} className="rounded-xl border border-line px-3 py-1.5 text-xs transition hover:bg-white/[0.04]">
                 <Sparkles className="me-1 inline size-3" /> نمونه {i + 1}
@@ -360,6 +472,147 @@ function BotModal({
           </div>
         </Field>
       </div>
+
+      <div className="mt-5 rounded-xl border border-line p-4">
+        <h3 className="mb-1 text-sm font-semibold">برگهٔ شخصیت</h3>
+        <p className="mb-3 text-xs leading-6 text-faint">
+          این‌ها را مدل در هر گفتگو می‌بیند و همیشه با خودش یکی نگه می‌دارد؛ به‌خاطر همین است که دو پروفایل شبیه هم حرف نمی‌زنند. خالی بگذاری، همان متن
+          «شخصیت» به‌کار می‌رود.
+        </p>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label="شهر">
+            <input className="field" value={traits.city ?? ''} onChange={(e) => setTraits({ ...traits, city: e.target.value })} placeholder="مثلاً کرج" />
+          </Field>
+          <Field label="کار یا تحصیل">
+            <input className="field" value={traits.work ?? ''} onChange={(e) => setTraits({ ...traits, work: e.target.value })} placeholder="دانشجوی گرافیک" />
+          </Field>
+          <Field label="زندگی">
+            <input className="field" value={traits.lives ?? ''} onChange={(e) => setTraits({ ...traits, lives: e.target.value })} placeholder="با خانواده" />
+          </Field>
+          <Field label="معمولاً کِی پای گوشی است">
+            <input className="field" value={traits.phone ?? ''} onChange={(e) => setTraits({ ...traits, phone: e.target.value })} placeholder="شب‌ها بعد از ۱۱" />
+          </Field>
+          <Field label="دوست دارد" hint="با ویرگول جدا کن">
+            <input className="field" value={listText(traits.likes)} onChange={(e) => setTraits({ ...traits, likes: listOf(e.target.value) })} />
+          </Field>
+          <Field label="حالش را می‌گیرد" hint="با ویرگول جدا کن">
+            <input className="field" value={listText(traits.dislikes)} onChange={(e) => setTraits({ ...traits, dislikes: listOf(e.target.value) })} />
+          </Field>
+          <div className="sm:col-span-2">
+            <Field label="درباره‌ی این‌ها حرف نمی‌زند" hint="با ویرگول جدا کن">
+              <input className="field" value={listText(traits.avoid)} onChange={(e) => setTraits({ ...traits, avoid: listOf(e.target.value) })} />
+            </Field>
+          </div>
+        </div>
+      </div>
+
+      {style && hours ? (
+        <div className="mt-4 rounded-xl border border-line p-4">
+          <h3 className="mb-1 text-sm font-semibold">طرز نوشتن و ساعت‌هایش</h3>
+          <p className="mb-3 text-xs leading-6 text-faint">
+            این‌ها هنگام ساخت برای هر پروفایل جداگانه ساخته می‌شوند تا همه یک‌جور تایپ نکنند و همه با هم بیدار نباشند. اگر دستی عوضشان کنی، همان می‌ماند.
+          </p>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="ایموجی">
+              <select className="field" value={style.emoji} onChange={(e) => setStyle({ ...style, emoji: Number(e.target.value) as 0 | 1 | 2 })}>
+                <option value={0}>هیچ‌وقت</option>
+                <option value={1}>کم</option>
+                <option value={2}>راحت</option>
+              </select>
+            </Field>
+            <Field label="علائم نگارشی">
+              <select className="field" value={style.punctuation} onChange={(e) => setStyle({ ...style, punctuation: Number(e.target.value) as 0 | 1 | 2 })}>
+                <option value={0}>تقریباً هیچ</option>
+                <option value={1}>کم</option>
+                <option value={2}>درست و کامل</option>
+              </select>
+            </Field>
+            <Field label="طول پیام (کلمه)" hint="از چند کلمه تا چند کلمه">
+              <div className="flex items-center gap-2" dir="ltr">
+                <input
+                  type="number"
+                  className="field"
+                  min={1}
+                  max={40}
+                  value={style.words[0]}
+                  onChange={(e) => setStyle({ ...style, words: [Number(e.target.value), style.words[1]] })}
+                />
+                <span className="text-faint">—</span>
+                <input
+                  type="number"
+                  className="field"
+                  min={2}
+                  max={60}
+                  value={style.words[1]}
+                  onChange={(e) => setStyle({ ...style, words: [style.words[0], Number(e.target.value)] })}
+                />
+              </div>
+            </Field>
+            <Field label="چطور می‌خندد" hint="خالی = نمی‌خندد">
+              <input className="field" value={style.laugh} onChange={(e) => setStyle({ ...style, laugh: e.target.value.slice(0, 12) })} placeholder="خخخ" />
+            </Field>
+            <Field label="جواب دو تکه" hint={`${Math.round(style.twoParts * 100)}٪ جواب‌ها در دو پیام می‌آید`}>
+              <input
+                type="range"
+                min={0}
+                max={60}
+                dir="ltr"
+                className="w-full"
+                value={Math.round(style.twoParts * 100)}
+                onChange={(e) => setStyle({ ...style, twoParts: Number(e.target.value) / 100 })}
+              />
+            </Field>
+            <div />
+            <Field label="ساعت خواب (تهران)">
+              <TimeInput value={hours.sleep} onChange={(v) => setHours({ ...hours, sleep: v })} />
+            </Field>
+            <Field label="ساعت بیدار شدن (تهران)">
+              <TimeInput value={hours.wake} onChange={(v) => setHours({ ...hours, wake: v })} />
+            </Field>
+            <div className="sm:col-span-2">
+              <Field label="سر کار یا کلاس" hint="در این ساعت‌ها دیرتر جواب می‌دهد؛ روزهای تعطیلش آزاد است">
+                {hours.busy.length ? (
+                  <div className="flex items-center gap-2" dir="ltr">
+                    <TimeInput value={hours.busy[0]![0]} onChange={(v) => setHours({ ...hours, busy: [[v, hours.busy[0]![1]]] })} />
+                    <span className="text-faint">—</span>
+                    <TimeInput value={hours.busy[0]![1]} onChange={(v) => setHours({ ...hours, busy: [[hours.busy[0]![0], v]] })} />
+                    <Button size="sm" variant="soft" onClick={() => setHours({ ...hours, busy: [] })}>
+                      حذف
+                    </Button>
+                  </div>
+                ) : (
+                  <Button size="sm" variant="soft" onClick={() => setHours({ ...hours, busy: [[9 * 60, 17 * 60]] })}>
+                    <Plus className="size-4" /> افزودن ساعت کاری
+                  </Button>
+                )}
+              </Field>
+            </div>
+            <div className="sm:col-span-2">
+              <span className="mb-1.5 block text-xs font-medium text-muted">روزهای تعطیلش</span>
+              <div className="flex flex-wrap gap-2">
+                {WEEK.map(([day, label]) => (
+                  <button
+                    key={day}
+                    type="button"
+                    onClick={() =>
+                      setHours({ ...hours, off: hours.off.includes(day) ? hours.off.filter((d) => d !== day) : [...hours.off, day] })
+                    }
+                    className={`rounded-xl border px-3 py-1.5 text-xs transition ${
+                      hours.off.includes(day) ? 'border-transparent brand-gradient text-white' : 'border-line hover:bg-white/[0.04]'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <p className="mt-4 rounded-xl bg-surface-2 px-4 py-3 text-xs leading-6 text-muted">
+          طرز نوشتن و ساعت‌های خواب و کار، برای هر پروفایل جداگانه و تصادفی ساخته می‌شود تا همه شبیه هم نباشند. بعد از ساخت، در همین پنجره قابل تغییر است.
+        </p>
+      )}
 
       <ErrorBox error={error} />
       <p className="mt-4 text-xs leading-6 text-faint">

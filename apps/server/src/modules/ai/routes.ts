@@ -8,9 +8,16 @@ import { parse, zUuid } from '../../lib/validate.js';
 import { allow, audit, requireAdmin } from './../admin/guard.js';
 import { savePhotoFor } from '../profile/routes.js';
 import { getSettings } from '../settings/settings.js';
-import { createBot, deleteBot, getBot, inventProfile, listBots, testModel, updateBot } from './service.js';
+import { inventCharacter } from './character.js';
+import { normalizeSchedule } from './schedule.js';
+import { createBot, deleteBot, getBot, listBots, styleOf, testModel, updateBot } from './service.js';
 
-const dto = (b: Awaited<ReturnType<typeof getBot>>) => ({
+/**
+ * What the panel sees. `style` and `schedule` are the values actually in use — her own where she has
+ * them, derived from her seed and the settings where she has not — so the panel never shows an empty
+ * box for hours she is in fact keeping. Saving them back pins them.
+ */
+const dto = (b: Awaited<ReturnType<typeof getBot>>, ai: { wakeAt: number; sleepAt: number }) => ({
   id: b.user_id,
   name: b.name,
   gender: b.gender,
@@ -19,6 +26,9 @@ const dto = (b: Awaited<ReturnType<typeof getBot>>) => ({
   bio: b.bio,
   maritalStatus: b.marital_status,
   persona: b.persona,
+  traits: b.traits ?? {},
+  style: styleOf(b),
+  schedule: normalizeSchedule(b.user_id, b.schedule, { wake: ai.wakeAt, sleep: ai.sleepAt }),
   model: b.model,
   enabled: b.enabled,
   discoverable: b.discoverable,
@@ -30,6 +40,35 @@ const dto = (b: Awaited<ReturnType<typeof getBot>>) => ({
   createdAt: b.created_at,
 });
 
+const Traits = z.object({
+  city: z.string().max(120).optional(),
+  work: z.string().max(120).optional(),
+  lives: z.string().max(120).optional(),
+  likes: z.array(z.string().max(60)).max(4).optional(),
+  dislikes: z.array(z.string().max(60)).max(3).optional(),
+  avoid: z.array(z.string().max(60)).max(4).optional(),
+  phone: z.string().max(120).optional(),
+});
+
+/** 0 none, 1 a little, 2 freely. */
+const level = z.union([z.literal(0), z.literal(1), z.literal(2)]);
+
+const Style = z.object({
+  emoji: level.optional(),
+  punctuation: level.optional(),
+  words: z.tuple([z.number().int().min(1).max(40), z.number().int().min(2).max(60)]).optional(),
+  twoParts: z.number().min(0).max(1).optional(),
+  laugh: z.string().max(12).optional(),
+});
+
+/** Minutes past Tehran midnight; a bedtime over 1440 is after midnight. */
+const Hours = z.object({
+  wake: z.number().int().min(0).max(1439).optional(),
+  sleep: z.number().int().min(0).max(2879).optional(),
+  busy: z.array(z.tuple([z.number().int().min(0).max(1440), z.number().int().min(0).max(2880)])).max(3).optional(),
+  off: z.array(z.number().int().min(0).max(6)).max(4).optional(),
+});
+
 const Profile = {
   name: z.string().min(2).max(30),
   gender: z.enum(['male', 'female']),
@@ -38,6 +77,9 @@ const Profile = {
   bio: z.string().max(500).nullable().optional(),
   maritalStatus: z.enum(MARITAL_IDS).nullable().optional(),
   persona: z.string().max(4000).optional(),
+  traits: Traits.optional(),
+  style: Style.optional(),
+  schedule: Hours.optional(),
   model: z.string().max(120).optional(),
   enabled: z.boolean().optional(),
 };
@@ -61,7 +103,7 @@ export async function aiRoutes(app: FastifyInstance) {
     const settings = await getSettings();
     const bots = await listBots();
     return {
-      items: bots.map(dto),
+      items: bots.map((b) => dto(b, settings.ai)),
       config: { enabled: settings.ai.enabled, model: settings.ai.model, keySet: hasLlmKey(), base: llmBase(), provider: llmProvider() },
     };
   });
@@ -98,12 +140,14 @@ export async function aiRoutes(app: FastifyInstance) {
       ids.push(id);
     }
     await audit(req.admin.id, 'ai.create', 'ai', ids[0]!, { count: body.count, name: body.name, model: body.model });
-    return { ids, items: await Promise.all(ids.map(async (id) => dto(await getBot(id)))) };
+    const { ai } = await getSettings();
+    return { ids, items: await Promise.all(ids.map(async (id) => dto(await getBot(id), ai))) };
   });
 
   app.get('/admin/v1/ai/:id', { preHandler: allow() }, async (req) => {
     const { id } = parse(z.object({ id: zUuid }), req.params);
-    return dto(await getBot(id));
+    const { ai } = await getSettings();
+    return dto(await getBot(id), ai);
   });
 
   app.patch('/admin/v1/ai/:id', { preHandler: allow() }, async (req) => {
@@ -117,6 +161,9 @@ export async function aiRoutes(app: FastifyInstance) {
         bio: Profile.bio,
         maritalStatus: Profile.maritalStatus,
         persona: Profile.persona,
+        traits: Profile.traits,
+        style: Profile.style,
+        schedule: Profile.schedule,
         model: Profile.model,
         enabled: Profile.enabled,
         discoverable: z.boolean().optional(),
@@ -124,8 +171,9 @@ export async function aiRoutes(app: FastifyInstance) {
       req.body,
     );
     const updated = await updateBot(id, body);
-    await audit(req.admin.id, 'ai.update', 'ai', id, body);
-    return dto(updated);
+    await audit(req.admin.id, 'ai.update', 'ai', id, { ...body, traits: undefined });
+    const { ai } = await getSettings();
+    return dto(updated, ai);
   });
 
   /** Adds one more picture to an AI profile (the first one is its main photo). */
@@ -135,7 +183,8 @@ export async function aiRoutes(app: FastifyInstance) {
     await getBot(id);
     await savePhotoFor(id, decodeImage(photo));
     await audit(req.admin.id, 'ai.photo', 'ai', id);
-    return dto(await getBot(id));
+    const { ai } = await getSettings();
+    return dto(await getBot(id), ai);
   });
 
   app.delete('/admin/v1/ai/:id', { preHandler: allow() }, async (req) => {
@@ -145,15 +194,18 @@ export async function aiRoutes(app: FastifyInstance) {
     return { ok: true };
   });
 
-  /** «نوشتن خودکار»: the model writes a bio and a persona for these few facts. */
+  /** «نوشتن خودکار»: the model invents the whole person from a name and an age. */
   app.post('/admin/v1/ai/invent', { preHandler: allow(), config: { rateLimit: { max: 30, timeWindow: '10 minutes' } } }, async (req) => {
     const b = parse(
-      z.object({ name: z.string().min(2).max(30), age: z.number().int().min(18).max(80), gender: z.enum(['male', 'female']).default('female') }),
+      z.object({
+        name: z.string().min(2).max(30),
+        age: z.number().int().min(18).max(80),
+        gender: z.enum(['male', 'female']).default('female'),
+        model: z.string().max(120).optional(),
+      }),
       req.body,
     );
-    const written = await inventProfile(b.name, b.age, b.gender);
-    if (!written.bio && !written.persona) return { ...written, error: 'مدل جوابی نداد؛ کلید و نام مدل را بررسی کن' };
-    return { ...written, error: null };
+    return inventCharacter(b);
   });
 
   /** «Does it answer?» — one real call to the model, shown back in the panel. */

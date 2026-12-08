@@ -932,6 +932,12 @@ describe('profiles the app runs itself', () => {
     await saveSettings({ ai: { ...ai, presence: false, nightSleep: false } }, null);
   });
 
+  /**
+   * A profile's way of writing is normally spread around by its own seed, which is the point — but a
+   * test about tone has to know what it asked for, so these tests pin it.
+   */
+  const TERSE = { emoji: 0 as const, punctuation: 0 as const, words: [3, 9] as [number, number], twoParts: 0, laugh: '' };
+
   /** Runs one test with different AI settings, and puts the old ones back afterwards. */
   async function withAi(patch: Record<string, unknown>, fn: () => Promise<void>) {
     const { saveSettings, getSettings } = await import('../../src/modules/settings/settings.js');
@@ -1006,7 +1012,7 @@ describe('profiles the app runs itself', () => {
     const { createBot } = await import('../../src/modules/ai/service.js');
     const { replyAsBot } = await import('../../src/modules/ai/service.js');
     const botId = await createBot(
-      { name: 'ساحل', gender: 'female', age: 26, bio: 'اهل کوه و قهوه', persona: 'پرانرژی و شوخ', model: 'test-model:1b' },
+      { name: 'ساحل', gender: 'female', age: 26, bio: 'اهل کوه و قهوه', persona: 'پرانرژی و شوخ', model: 'test-model:1b', style: TERSE },
       adminId,
     );
 
@@ -1032,7 +1038,10 @@ describe('profiles the app runs itself', () => {
     } finally {
       fake.restore();
     }
-    assert.equal(fake.seen.length, 1, 'one call to ollama');
+    // the model's answer carried an emoji and a full stop, which this profile never writes: she is
+    // asked once more, and when the second try is no better the text is repaired rather than binned
+    assert.equal(fake.seen.length, 2, 'asked again, once');
+    assert.match(fake.seen[1]!.body.messages.at(-1).content, /دوباره بنویس/, 'and told what was wrong');
     assert.equal(fake.seen[0]!.url, 'https://llm.test/api/chat');
     assert.equal(fake.seen[0]!.auth, 'Bearer test-key');
     assert.equal(fake.seen[0]!.body.model, 'test-model:1b', 'her own model wins over the default');
@@ -1047,7 +1056,7 @@ describe('profiles the app runs itself', () => {
     const msgs = await call('GET', `/v1/conversations/${matchId}/messages`, him.token);
     assert.equal(msgs.body.items[0].senderId, botId, 'her answer is the newest message');
     assert.match(msgs.body.items[0].body, /عاشق کوهم/);
-    assert.doesNotMatch(msgs.body.items[0].body, /\p{Extended_Pictographic}/u, 'the emoji the model sent is stripped');
+    assert.doesNotMatch(msgs.body.items[0].body, /\p{Extended_Pictographic}/u, 'the emoji she never writes is gone');
     assert.ok(
       msgs.body.items.some((m: { kind: string; body: string }) => m.kind === 'system' && /پروفایلت/.test(m.body)),
       'she looked at his profile before answering, and he is told so',
@@ -1157,25 +1166,40 @@ describe('profiles the app runs itself', () => {
     assert.equal(msgs[0]!.replyTo, firstOfRun, 'she quotes the message she is answering');
   });
 
-  test('the prompt bans emoji outright and tells her not to owe him anything', async () => {
+  test('each profile is told how she herself writes, not one rule for all of them', async () => {
     const adminId = await admin();
     const { createBot, replyAsBot } = await import('../../src/modules/ai/service.js');
-    const botId = await createBot({ name: 'شیدا', gender: 'female', age: 24 }, adminId);
-    const him = await login();
-    await onboard(him.token, 'male', 26);
-    const matchId = (await call('POST', '/v1/discover/chat', him.token, { targetId: botId, text: 'سلام شیدا' })).body.matchId as string;
-    const fake = fakeLlm('سلام');
-    try {
-      await replyAsBot(matchId, botId, him.me.id);
-    } finally {
-      fake.restore();
-    }
-    const prompt = fake.seen[0]!.body.messages[0].content as string;
-    assert.match(prompt, /هیچ ایموجی ننویس/);
-    assert.match(prompt, /کمی مغرور/);
-    assert.match(prompt, /هیچ بدهی‌ای نداری/);
-    assert.match(prompt, /دو پیام کوتاه/, 'and that she may answer in two messages');
-    assert.match(prompt, /همین الان پروفایلش را دیدی/, 'the first answer knows she just looked at his profile');
+
+    /** The system prompt this profile is given on her first answer. */
+    const promptFor = async (style: Record<string, unknown>, traits?: Record<string, unknown>) => {
+      const botId = await createBot({ name: 'شیدا', gender: 'female', age: 24, style, traits }, adminId);
+      const him = await login();
+      await onboard(him.token, 'male', 26);
+      const matchId = (await call('POST', '/v1/discover/chat', him.token, { targetId: botId, text: 'سلام شیدا' })).body.matchId as string;
+      const fake = fakeLlm('سلام');
+      try {
+        await replyAsBot(matchId, botId, him.me.id);
+      } finally {
+        fake.restore();
+      }
+      return fake.seen[0]!.body.messages[0].content as string;
+    };
+
+    const terse = await promptFor(TERSE, { city: 'کرج', work: 'دانشجوی گرافیک', dislikes: ['سوال تکراری'] });
+    assert.match(terse, /ایموجی و شکلک هیچ‌وقت ننویس/);
+    assert.match(terse, /علامت نگارشی تقریباً نگذار/);
+    assert.match(terse, /۳ تا ۹ کلمه|3 تا 9 کلمه/, 'how long her messages run');
+    assert.match(terse, /ساکن کرج/, 'her character sheet is in the prompt');
+    assert.match(terse, /سوال تکراری/, 'including what annoys her');
+    assert.match(terse, /نمونهٔ لحن/, 'with an example of the tone, which is what a small model copies');
+    assert.match(terse, /اصلاً گرم نگیر/, 'a stranger does not get a warm first answer');
+    assert.match(terse, /هوش مصنوعی/, 'and she never admits to being one');
+
+    const warm = await promptFor({ emoji: 2, punctuation: 2, words: [8, 24], twoParts: 0.4, laugh: '😂' });
+    assert.match(warm, /ایموجی راحت بنویس/, 'another profile writes emoji freely');
+    assert.doesNotMatch(warm, /ایموجی و شکلک هیچ‌وقت ننویس/);
+    assert.match(warm, /۸ تا ۲۴ کلمه|8 تا 24 کلمه/);
+    assert.match(warm, /😂/, 'and laughs her own way');
   });
 
   test('it types first, drops the punctuation, and gives up after the message ceiling', async () => {
@@ -1185,7 +1209,7 @@ describe('profiles the app runs itself', () => {
     const before = (await getSettings()).ai;
     await saveSettings({ ai: { ...before, maxMessages: 2, presence: true } }, null);
     try {
-      const botId = await createBot({ name: 'هستی', gender: 'female', age: 25 }, adminId);
+      const botId = await createBot({ name: 'هستی', gender: 'female', age: 25, style: TERSE }, adminId);
       const him = await login();
       await onboard(him.token, 'male', 29);
       const matchId = (await call('POST', '/v1/discover/chat', him.token, { targetId: botId, text: 'سلام' })).body.matchId as string;
@@ -1366,7 +1390,7 @@ describe('profiles the app runs itself', () => {
   test('she comes online, reads it and types before answering — and the dashboard numbers stay honest', async () => {
     const adminId = await admin();
     const { createBot, replyAsBot } = await import('../../src/modules/ai/service.js');
-    const botId = await createBot({ name: 'نگار', gender: 'female', age: 26, model: 'test-model:1b' }, adminId);
+    const botId = await createBot({ name: 'نگار', gender: 'female', age: 26, model: 'test-model:1b', style: TERSE }, adminId);
     const him = await login();
     await onboard(him.token, 'male', 29);
     const matchId = (await call('POST', '/v1/discover/chat', him.token, { targetId: botId, text: 'سلام نگار' })).body.matchId as string;
@@ -1485,7 +1509,7 @@ describe('profiles the app runs itself', () => {
   test('a retry of the same booking cannot answer twice, and a message that lands mid-answer is not lost', async () => {
     const adminId = await admin();
     const { createBot, replyAsBot } = await import('../../src/modules/ai/service.js');
-    const botId = await createBot({ name: 'ترانه', gender: 'female', age: 25 }, adminId);
+    const botId = await createBot({ name: 'ترانه', gender: 'female', age: 25, style: TERSE }, adminId);
     const him = await login();
     await onboard(him.token, 'male', 30);
     const matchId = (await call('POST', '/v1/discover/chat', him.token, { targetId: botId, text: 'سلام' })).body.matchId as string;
@@ -1527,10 +1551,73 @@ describe('profiles the app runs itself', () => {
     assert.equal(await hers(), 2, 'nothing of his is left unanswered');
   });
 
+  test('a phone number is cut out, and «I am a language model» is never sent at all', async () => {
+    const adminId = await admin();
+    const { createBot, replyAsBot } = await import('../../src/modules/ai/service.js');
+    const him = await login();
+    await onboard(him.token, 'male', 31);
+
+    const chatWith = async (name: string, reply: string) => {
+      const botId = await createBot({ name, gender: 'female', age: 26, style: TERSE }, adminId);
+      const matchId = (await call('POST', '/v1/discover/chat', him.token, { targetId: botId, text: 'سلام' })).body.matchId as string;
+      const fake = fakeLlm(reply);
+      try {
+        await replyAsBot(matchId, botId, him.me.id);
+      } finally {
+        fake.restore();
+      }
+      const items = (await call('GET', `/v1/conversations/${matchId}/messages`, him.token)).body.items as { senderId: string; kind: string; body: string }[];
+      const [row] = await sql<{ last_error: string | null }[]>`SELECT last_error FROM ai_bots WHERE user_id = ${botId}`;
+      return { calls: fake.seen.length, said: items.filter((m) => m.senderId === botId && m.kind === 'text').map((m) => m.body), error: row!.last_error };
+    };
+
+    // a number she must not hand out: she is asked again, and what is left of the answer is sent
+    const number = await chatWith('سمیرا', 'شمارم ۰۹۱۲۱۲۳۴۵۶۷ بهم زنگ بزن');
+    assert.equal(number.calls, 2, 'asked again before anything was posted');
+    assert.equal(number.said.length, 1);
+    assert.doesNotMatch(number.said[0]!, /\d|[۰-۹]/u, 'no number reached him');
+    assert.match(number.said[0]!, /زنگ بزن/, 'the rest of what she said did');
+
+    // an admission cannot be patched up, so she says nothing and the panel is told why
+    const reveal = await chatWith('نازی', 'من یک هوش مصنوعی هستم و نمی‌تونم کمکت کنم');
+    assert.equal(reveal.said.length, 0, 'nothing was sent');
+    assert.match(reveal.error ?? '', /آدم نیستی/, 'and the panel can see what happened');
+  });
+
+  test('now and then an answer comes as two messages, a moment apart', async () => {
+    const adminId = await admin();
+    const { createBot, replyAsBot } = await import('../../src/modules/ai/service.js');
+    // twoParts = 1: this profile always sends the second thought separately
+    const botId = await createBot(
+      { name: 'لاله', gender: 'female', age: 27, style: { ...TERSE, punctuation: 1, words: [4, 20], twoParts: 1 } },
+      adminId,
+    );
+    const him = await login();
+    await onboard(him.token, 'male', 29);
+    const matchId = (await call('POST', '/v1/discover/chat', him.token, { targetId: botId, text: 'سلام' })).body.matchId as string;
+    const fake = fakeLlm('سلام خوبی؟ منم تازه رسیدم خونه');
+    try {
+      await replyAsBot(matchId, botId, him.me.id);
+    } finally {
+      fake.restore();
+    }
+    const items = (await call('GET', `/v1/conversations/${matchId}/messages`, him.token)).body.items as {
+      senderId: string;
+      kind: string;
+      body: string;
+      replyTo: unknown;
+    }[];
+    const hers = items.filter((m) => m.senderId === botId && m.kind === 'text').reverse();
+    assert.equal(hers.length, 2, `two messages, not one: ${JSON.stringify(hers.map((m) => m.body))}`);
+    assert.match(hers[0]!.body, /^سلام خوبی؟$/);
+    assert.match(hers[1]!.body, /تازه رسیدم خونه/);
+    assert.equal(hers[1]!.replyTo, null, 'her own second message is not a reply to him');
+  });
+
   test('a name prefix, quotes and a stage direction are stripped off the answer', async () => {
     const adminId = await admin();
     const { createBot, replyAsBot } = await import('../../src/modules/ai/service.js');
-    const botId = await createBot({ name: 'آیدا', gender: 'female', age: 25, persona: 'آرام' }, adminId);
+    const botId = await createBot({ name: 'آیدا', gender: 'female', age: 25, persona: 'آرام', style: TERSE }, adminId);
     const him = await login();
     await onboard(him.token, 'male', 31);
     const matchId = (await call('POST', '/v1/discover/chat', him.token, { targetId: botId, text: 'سلام!' })).body.matchId as string;

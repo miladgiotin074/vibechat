@@ -17,7 +17,8 @@ import { ageFrom } from '../../lib/text.js';
 import { botApi, escapeHtml } from '../bot/sender.js';
 import { savePhotoFor } from '../profile/routes.js';
 import { getSettings } from '../settings/settings.js';
-import { createBot, getBot, inventProfile } from './service.js';
+import { inventCharacter } from './character.js';
+import { createBot, getBot } from './service.js';
 
 const PENDING_TTL_S = 3600;
 const MAX_PHOTO_BYTES = 8 * 1024 * 1024;
@@ -127,10 +128,17 @@ export async function createFromForward(ctx: Context, token: string) {
   const { ai } = await getSettings();
 
   try {
-    // the model writes the bio and the persona, so there is nothing to type here
-    const written = await inventProfile(candidate.name, ai.defaultAge);
+    // the model invents who she is, so there is nothing to type here
+    const written = await inventCharacter({ name: candidate.name, age: ai.defaultAge });
     const id = await createBot(
-      { name: candidate.name, gender: 'female', age: ai.defaultAge, bio: written.bio || null, persona: written.persona },
+      {
+        name: candidate.name,
+        gender: 'female',
+        age: ai.defaultAge,
+        bio: written.bio || null,
+        persona: written.persona,
+        traits: written.traits,
+      },
       null,
     );
     let photo = false;
