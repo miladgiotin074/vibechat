@@ -58,10 +58,10 @@ export const SettingsSchema = z.object({
       link: z.string().max(200),
     }),
   }),
-  /** «تأیید حساب»: an unverified account may send only so many messages, then they have to verify. */
+  /** «تأیید حساب»: an unverified man may send only so many messages, then he has to verify. */
   verification: z.object({
     enabled: z.boolean(),
-    /** Messages one account may send in one conversation before the gate comes down (0 = no gate). */
+    /** Messages he may send in one conversation before the gate comes down (0 = no gate). */
     freeMessages: z.number().int().min(0).max(100),
   }),
   /** Profiles the app runs itself, answered by a model through an OpenAI-compatible gateway. */

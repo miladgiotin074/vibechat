@@ -114,9 +114,9 @@ async function assertMaySend(matchId: string, me: string, peerId: string, max: n
 }
 
 /**
- * «تأیید حساب»: an unverified account, woman or man, gets a few messages per conversation and
- * then has to verify to carry on. The app's own profiles are verified from the start. The app
- * answers `verification_required` and opens the verification screen.
+ * «تأیید حساب»: an unverified account gets a few messages per conversation, and then has to verify
+ * to carry on. Women and the app's own profiles are verified from the start, so in practice this is
+ * the gate men meet. The app answers `verification_required` and opens the verification screen.
  */
 async function assertVerified(matchId: string, me: string, user: { verified?: boolean }, freeMessages: number) {
   if (freeMessages <= 0 || user.verified) return;

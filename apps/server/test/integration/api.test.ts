@@ -2027,13 +2027,13 @@ describe('«تأیید حساب»', () => {
     return { ...u, me };
   }
 
-  test('a woman starts unverified, the same as a man', async () => {
+  test('a man starts unverified and a woman does not', async () => {
     const him = await raw('male');
     assert.equal(him.me.verified, false, 'every man starts unverified');
     const her = await raw('female');
-    assert.equal(her.me.verified, false, 'every woman starts unverified');
+    assert.equal(her.me.verified, true, 'women are verified from the start');
     const [bot] = await sql<{ verified: boolean }[]>`SELECT verified FROM users WHERE is_ai LIMIT 1`;
-    if (bot) assert.equal(bot.verified, true, 'the profiles the app runs stay verified');
+    if (bot) assert.equal(bot.verified, true, 'and so are the profiles the app runs');
   });
 
   test('he gets three messages per conversation, then the gate, and verifying lifts it', async () => {
@@ -2075,17 +2075,15 @@ describe('«تأیید حساب»', () => {
       await verify(him.me.id);
       assert.equal((await say('حالا می‌تونم')).status, 200, 'once verified, the gate is gone');
 
-      // she meets the same gate until she verifies
+      // she meets no gate at all: as many messages as she likes, unverified or not
       const woman = await raw('female');
       const peer = await onboard((await login()).token, 'male', 27);
       const hers = (await call('POST', '/v1/discover/chat', woman.token, { targetId: peer.id, text: 'سلام' })).body.matchId as string;
       const sheSays = (text: string) =>
         call('POST', `/v1/conversations/${hers}/messages`, woman.token, { text, clientId: 'w' + Math.random().toString(36).slice(2, 12) });
-      assert.equal((await sheSays('خوبی؟')).status, 200);
-      assert.equal((await sheSays('کجایی؟')).status, 200);
-      const herBlock = await sheSays('چرا جواب نمی‌دی');
-      assert.equal(herBlock.status, 403);
-      assert.equal(herBlock.body.code, 'verification_required');
+      for (const text of ['خوبی؟', 'کجایی؟', 'چرا جواب نمی‌دی', 'هوی']) {
+        assert.equal((await sheSays(text)).status, 200, `a woman is never gated: «${text}»`);
+      }
     } finally {
       await saveSettings({ verification: before, matching }, null);
     }
