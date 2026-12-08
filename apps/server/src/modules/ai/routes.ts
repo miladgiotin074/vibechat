@@ -3,7 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { MARITAL_IDS } from '../../data/catalog.js';
 import { badRequest } from '../../lib/errors.js';
-import { hasLlmKey, listModels, llmBase, LlmError } from '../../lib/llm.js';
+import { hasLlmKey, listModels, llmBase, LlmError, llmProvider } from '../../lib/llm.js';
 import { parse, zUuid } from '../../lib/validate.js';
 import { allow, audit, requireAdmin } from './../admin/guard.js';
 import { savePhotoFor } from '../profile/routes.js';
@@ -62,13 +62,15 @@ export async function aiRoutes(app: FastifyInstance) {
     const bots = await listBots();
     return {
       items: bots.map(dto),
-      config: { enabled: settings.ai.enabled, model: settings.ai.model, keySet: hasLlmKey(), base: llmBase() },
+      config: { enabled: settings.ai.enabled, model: settings.ai.model, keySet: hasLlmKey(), base: llmBase(), provider: llmProvider() },
     };
   });
 
   /** The model ids this account may use. Empty list (with a reason) when the key is missing. */
   app.get('/admin/v1/ai/models', { preHandler: allow() }, async () => {
-    if (!hasLlmKey()) return { items: [], error: 'کلید هوش مصنوعی روی سرور تنظیم نشده (LLM_API_KEY)' };
+    if (!hasLlmKey() && !/localhost|127\.0\.0\.1/.test(llmBase())) {
+      return { items: [], error: 'کلید هوش مصنوعی روی سرور تنظیم نشده (LLM_API_KEY)' };
+    }
     try {
       return { items: await listModels(), error: null };
     } catch (e) {

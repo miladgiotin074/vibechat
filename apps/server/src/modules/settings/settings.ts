@@ -74,8 +74,17 @@ export const SettingsSchema = z.object({
     leadNewcomerHours: z.number().int().min(0).max(24 * 30),
     /** How many AI profiles at most are put in front of a newcomer. */
     leadCount: z.number().int().min(0).max(20),
-    /** Seconds before the answer lands (plus up to the same again at random), so it isn't instant. */
-    replyDelayS: z.number().int().min(0).max(600),
+    /** Off: profiles answer round the clock. On: a message sent at night is answered in the morning. */
+    nightSleep: z.boolean(),
+    /**
+     * Minutes past Tehran midnight a profile goes to bed and wakes up. Each profile's own hours are
+     * spread around these by up to an hour and a quarter, so they do not all keep the same clock.
+     * Bedtime over 1440 is after midnight (1470 = 00:30).
+     */
+    sleepAt: z.number().int().min(0).max(2879),
+    wakeAt: z.number().int().min(0).max(1439),
+    /** Off: profiles never show as online, never mark messages read and never show «در حال نوشتن…». */
+    presence: z.boolean(),
     /** How many of the conversation's last messages the model is given. */
     historyMessages: z.number().int().min(2).max(50),
     /** After this many messages of its own to one person, the profile stops answering (0 = never). */
@@ -136,7 +145,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
     model: 'glm-5.2',
     leadNewcomerHours: 48,
     leadCount: 3,
-    replyDelayS: 8,
+    nightSleep: true,
+    sleepAt: 1470,
+    wakeAt: 510,
+    presence: true,
     historyMessages: 16,
     maxMessages: 40,
     telegramAdmins: [],

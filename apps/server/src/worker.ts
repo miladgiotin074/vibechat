@@ -45,7 +45,7 @@ async function handle(job: Job<JobData | Scheduled>) {
     case 'announce':
       return announce(data.announcementId, log);
     case 'ai-reply':
-      return replyAsBot(data.matchId, data.botId, data.toId, log);
+      return replyAsBot(data.matchId, data.botId, data.toId, log, { dueAt: data.dueAt, deferrals: data.deferrals });
     case 'daily-stats':
       return dailyStats();
     case 'cleanup':

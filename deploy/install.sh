@@ -128,7 +128,7 @@ if [[ ! -f .env || ${RECONFIGURE:-0} == 1 ]]; then
     ask BOT_USERNAME "Bot username (without @)"
   fi
   ask ADMIN_USERNAME "Admin panel username" "admin"
-  ask LLM_API_KEY "AI API key for the AI profiles, from llmka.dev (Enter to skip)" "$(get_env LLM_API_KEY)"
+  ask LLM_API_KEY "AI API key for the AI profiles, from ollama.com (Enter to skip)" "$(get_env LLM_API_KEY)"
   if [[ -z ${ADMIN_PASSWORD:-} && ${FRESH:-0} == 1 ]]; then ADMIN_PASSWORD=$(rand 9); GENERATED_ADMIN=1; fi
 
   set_env APP_DOMAIN "$APP"; set_env API_DOMAIN "$API"; set_env ADMIN_DOMAIN "$ADMIN"; set_env MEDIA_DOMAIN "$MEDIA"

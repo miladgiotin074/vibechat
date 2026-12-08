@@ -71,12 +71,20 @@ const EnvSchema = z.object({
   TELEGRAM_MTPROTO_SOCKS_PORT: z.coerce.number().int().min(1).max(65535).default(18080),
 
   /**
-   * The language model behind the AI profiles: any OpenAI-compatible gateway.
-   * Default base: llmka.dev (key from https://llmka.dev/app/keys). OLLAMA_API_KEY is still read as
-   * a fallback, so an older .env keeps working after an update.
+   * The language model behind the AI profiles.
+   *
+   * Default: Ollama's hosted API — key from https://ollama.com/settings/keys. The same wire format
+   * is what a local `ollama serve` speaks, so LLM_BASE_URL=http://localhost:11434 works as-is (and
+   * needs no key). `openai` is for any OpenAI-compatible gateway instead, e.g. llmka.dev with
+   * LLM_BASE_URL=https://api.llmka.dev/v1.
+   *
+   * The provider and the base URL must agree, which is why neither lives in the panel's settings:
+   * a live key pointed at the wrong wire format fails on every call.
    */
+  LLM_PROVIDER: z.enum(['ollama', 'openai']).default('ollama'),
   LLM_API_KEY: z.string().default(''),
-  LLM_BASE_URL: z.string().default('https://api.llmka.dev/v1'),
+  LLM_BASE_URL: z.string().default('https://ollama.com'),
+  /** An .env written before this was configurable still works. */
   OLLAMA_API_KEY: z.string().default(''),
 
   /** Creates this admin on boot when no admin exists yet. */

@@ -13,8 +13,10 @@ import { ageFrom, birthdateForAge, normalizeText } from '../../lib/text.js';
 import { invalidateUser } from '../auth/guard.js';
 import { insertMessage } from '../chat/routes.js';
 import { noteProfileView } from '../chat/service.js';
-import { publishToUser } from '../realtime/bus.js';
 import { getSettings } from '../settings/settings.js';
+import { nextReplyAt } from './behaviour.js';
+import { appearOnline, readUpTo, sleep, touchSeen, typeFor, typingTime } from './presence.js';
+import { asleepAt, nextWake, normalizeSchedule, type Schedule } from './schedule.js';
 
 export interface AiBotRow {
   user_id: string;
@@ -236,7 +238,7 @@ function warmth(bot: { gender: string | null; name: string | null }, turn: { rep
 async function history(matchId: string, botId: string, limit: number) {
   const rows = await sql<{ sender_id: string; kind: string; body: string | null }[]>`
     SELECT sender_id, kind, body FROM messages
-    WHERE match_id = ${matchId} AND NOT ghost AND kind IN ('text', 'image')
+    WHERE match_id = ${matchId} AND NOT ghost AND deleted_at IS NULL AND kind IN ('text', 'image')
     ORDER BY id DESC LIMIT ${limit}`;
   return rows
     .reverse()
@@ -247,8 +249,17 @@ async function history(matchId: string, botId: string, limit: number) {
     .filter((m) => m.content);
 }
 
+/** The hours this profile keeps. Its own, once migration 034 gives it one; derived from its id until then. */
+export async function scheduleFor(botId: string): Promise<Schedule> {
+  const { ai } = await getSettings();
+  const schedule = normalizeSchedule(botId, null, { wake: ai.wakeAt, sleep: ai.sleepAt });
+  // nights switched off: a night of zero length, which asleepAt() reads as never asleep
+  return ai.nightSleep ? schedule : { ...schedule, wake: 0, sleep: 0 };
+}
+
 /**
- * The peer of this conversation is an AI profile and someone just wrote to it: book a reply.
+ * The peer of this conversation is an AI profile and someone just wrote to it: book a reply for
+ * whenever a person would get round to it — minutes if she is up, the morning if she is asleep.
  * Called from the message path, so it must never throw into the sender's request.
  */
 export async function maybeScheduleReply(matchId: string, senderId: string, peerId: string) {
@@ -258,16 +269,30 @@ export async function maybeScheduleReply(matchId: string, senderId: string, peer
   if (!bot) return;
   const { ai } = await getSettings();
   if (!ai.enabled || !hasLlmKey()) return;
-  // a human pause, so the answer doesn't land in the same instant as the question
-  const delay = (ai.replyDelayS + Math.floor(Math.random() * Math.max(1, ai.replyDelayS))) * 1000;
-  await enqueue({ name: 'ai-reply', matchId, botId: peerId, toId: senderId }, delay);
+  const [spoken] = await sql`
+    SELECT 1 FROM messages WHERE match_id = ${matchId} AND sender_id = ${peerId} AND NOT ghost LIMIT 1`;
+  const due = nextReplyAt(await scheduleFor(peerId), { firstReply: !spoken });
+  await bookReply(matchId, peerId, senderId, due.at);
+}
+
+/**
+ * One queue entry per due time. The id is derived from it, so a retry of the same booking can never
+ * become a second answer, and two messages that arrive a minute apart share the one answer.
+ */
+async function bookReply(matchId: string, botId: string, toId: string, at: Date, deferrals = 0) {
+  const dueAt = at.getTime();
+  await enqueue(
+    { name: 'ai-reply', matchId, botId, toId, dueAt, deferrals },
+    Math.max(0, dueAt - Date.now()),
+    `ai-reply-${matchId}-${dueAt}`,
+  );
 }
 
 /**
  * Worker side: ask the model and post the answer. Does nothing when the person has meanwhile left
  * the conversation, blocked the profile, or the profile already answered last.
  */
-export async function replyAsBot(matchId: string, botId: string, toId: string, log?: Logger) {
+export async function replyAsBot(matchId: string, botId: string, toId: string, log?: Logger, job: { dueAt?: number; deferrals?: number } = {}) {
   const [bot] = await sql<AiBotRow[]>`
     SELECT b.*, u.name, u.gender, u.birthdate::text AS birthdate, u.bio, u.marital_status, u.interested_in,
            u.status, u.discoverable, u.photo_count, u.last_active_at, u.created_at
@@ -279,12 +304,30 @@ export async function replyAsBot(matchId: string, botId: string, toId: string, l
     JOIN match_members mm ON mm.match_id = m.id AND mm.user_id = ${botId} AND mm.peer_id = ${toId}
     WHERE m.id = ${matchId}`;
   if (!m || m.status !== 'active') return;
-  if (m.last_sender_id === botId) return; // already answered; nothing new to answer
   const [blocked] = await sql`
     SELECT 1 FROM blocks WHERE (blocker_id = ${toId} AND blocked_id = ${botId}) OR (blocker_id = ${botId} AND blocked_id = ${toId})`;
   if (blocked) return;
 
   const settings = await getSettings();
+  // Nothing of theirs left unanswered: either they never wrote, or an earlier booking already
+  // covered it. Asking «did the profile speak last?» instead loses a message that arrived while
+  // the previous answer was being written.
+  const [waiting] = await sql`
+    SELECT 1 FROM messages
+    WHERE match_id = ${matchId} AND sender_id = ${toId} AND NOT ghost AND deleted_at IS NULL
+      AND id > coalesce((SELECT max(id) FROM messages WHERE match_id = ${matchId} AND sender_id = ${botId}), 0)
+    LIMIT 1`;
+  if (!waiting) return;
+
+  // The hour moved under the booking (a retry, a restart, a changed setting): she is in bed now,
+  // so it waits for the morning instead of answering at 03:00.
+  const schedule = await scheduleFor(botId);
+  if (asleepAt(schedule) && (job.deferrals ?? 0) < 3) {
+    const wake = nextWake(schedule);
+    await bookReply(matchId, botId, toId, new Date(wake.getTime() + (10 + Math.random() * 60) * 60_000), (job.deferrals ?? 0) + 1);
+    return;
+  }
+
   const [peer] = await sql<{ name: string | null; birthdate: string | null; gender: string | null; bio: string | null }[]>`
     SELECT name, birthdate::text AS birthdate, gender, bio FROM users WHERE id = ${toId}`;
   // Enough is enough: after so many messages to one person the profile simply stops answering.
@@ -299,11 +342,21 @@ export async function replyAsBot(matchId: string, botId: string, toId: string, l
   if (!turns.length) return;
   const replies = turns.filter((x) => x.role === 'assistant').length;
 
-  // Before the first answer, open their profile — which is what anyone does with a stranger's
-  // message, and which tells them «X looked at your profile» exactly as a real visit would.
+  // She picks the phone up and opens the conversation: «آنلاین», «آخرین بازدید» moves, and what he
+  // wrote turns read. All of it before the model is asked, because that is the order a person does
+  // it in.
+  if (settings.ai.presence) {
+    await touchSeen(botId).catch(() => undefined);
+    await appearOnline(botId, 150).catch(() => undefined);
+    await readUpTo(matchId, botId, toId).catch(() => undefined);
+  }
+
+  // Then, the first time, she looks at who it is — which tells him «X looked at your profile»
+  // exactly as a real visit would.
   if (replies === 0) await noteProfileView(botId, toId).catch(() => undefined);
 
   const model = bot.model || settings.ai.model;
+  const askedAt = Date.now();
   try {
     const raw = await chat(
       [
@@ -318,26 +371,30 @@ export async function replyAsBot(matchId: string, botId: string, toId: string, l
     const parts = split(raw);
     if (!parts.length) throw new LlmError('nothing usable in the reply', 502);
     const quote = await quoted(matchId, botId, toId);
+    // reading a message and starting to type are not the same instant: a second or two of silence
+    // sits between them, minus however long the model already took
+    if (settings.ai.presence) await sleep(1_200 + Math.random() * 2_800 - (Date.now() - askedAt));
+    const due = job.dueAt ?? askedAt;
     for (const [i, body] of parts.entries()) {
       // a second message is a thought that came after the first, so it comes a moment later
       if (i > 0) await sleep(1_000 + Math.floor(Math.random() * 2_000));
       // and either way, they see «در حال نوشتن…» first, for about as long as typing it would take
-      await typeFor(matchId, botId, toId, typingTime(body));
+      if (settings.ai.presence) await typeFor(matchId, botId, toId, typingTime(body));
       await insertMessage(matchId, botId, toId, {
         kind: 'text',
         body,
         media: null,
         // only the first message quotes; a follow-up of your own is never a reply to them
         replyTo: i === 0 ? quote : null,
-        clientId: `ai-${matchId}-${Date.now()}-${i}`,
+        // derived from the booking, so a queue retry writes over the same row instead of a second message
+        clientId: `ai-${matchId}-${due}-${i}`,
       });
     }
     await sql`
       UPDATE ai_bots SET replies = replies + 1, last_reply_at = now(), last_error = NULL, updated_at = now()
       WHERE user_id = ${botId}`;
-    // it was «around» just now, which is what discovery and the chat header show
-    await sql`UPDATE users SET last_active_at = now() WHERE id = ${botId}`;
-    await invalidateUser(botId);
+    // she stays on her phone a little longer, then goes grey on its own (the key is never deleted)
+    if (settings.ai.presence) await appearOnline(botId, 60 + Math.random() * 180).catch(() => undefined);
   } catch (e) {
     const msg = e instanceof Error ? e.message.slice(0, 300) : 'reply failed';
     await sql`UPDATE ai_bots SET last_error = ${msg}, updated_at = now() WHERE user_id = ${botId}`;
@@ -345,23 +402,6 @@ export async function replyAsBot(matchId: string, botId: string, toId: string, l
     throw e; // let the queue retry it
   }
 }
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-/**
- * «در حال نوشتن…» on the other person's screen, the same event a real keyboard sends. The app
- * shows it for 4 seconds, so a longer wait is kept alive by sending it again.
- */
-async function typeFor(matchId: string, botId: string, toId: string, ms: number) {
-  const until = Date.now() + ms;
-  do {
-    await publishToUser(toId, { type: 'typing', data: { matchId, userId: botId } });
-    await sleep(Math.min(3_000, Math.max(0, until - Date.now())));
-  } while (Date.now() < until);
-}
-
-/** Roughly how long someone takes to type this, with a floor and a ceiling. */
-const typingTime = (text: string) => Math.min(5_000, 800 + [...text].length * 60);
 
 /**
  * Which of their messages this answer hangs under. People quote when they are answering one of
@@ -371,7 +411,7 @@ const typingTime = (text: string) => Math.min(5_000, 800 + [...text].length * 60
 async function quoted(matchId: string, botId: string, toId: string): Promise<string | null> {
   const rows = await sql<{ id: string }[]>`
     SELECT id::text AS id FROM messages
-    WHERE match_id = ${matchId} AND NOT ghost AND kind = 'text' AND sender_id = ${toId}
+    WHERE match_id = ${matchId} AND NOT ghost AND deleted_at IS NULL AND kind = 'text' AND sender_id = ${toId}
       AND id > coalesce((SELECT max(id) FROM messages WHERE match_id = ${matchId} AND sender_id = ${botId}), 0)
     ORDER BY id`;
   if (rows.length > 1) return rows[0]!.id;

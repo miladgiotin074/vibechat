@@ -19,8 +19,12 @@ export type JobData =
   | { name: 'delete-objects'; keys: string[] }
   | { name: 'account-deleted'; userId: string }
   | { name: 'announce'; announcementId: string }
-  /** Someone wrote to an AI profile: ask the model and post the answer as that profile. */
-  | { name: 'ai-reply'; matchId: string; botId: string; toId: string }
+  /**
+   * Someone wrote to an AI profile: ask the model and post the answer as that profile. `dueAt` is
+   * when the answer was booked for — the answer's client id comes from it, so a retry cannot post
+   * twice. `deferrals` counts how often it has been pushed to the next waking hour.
+   */
+  | { name: 'ai-reply'; matchId: string; botId: string; toId: string; dueAt?: number; deferrals?: number }
   /** MTProto: invite mutual contacts into a group for one stored session (one run row). */
   | { name: 'tg-group-invite'; runId: string }
   /** Pick up invite runs whose worker died mid-batch. */

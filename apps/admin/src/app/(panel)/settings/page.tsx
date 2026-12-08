@@ -24,7 +24,10 @@ interface Settings {
     model: string;
     leadNewcomerHours: number;
     leadCount: number;
-    replyDelayS: number;
+    nightSleep: boolean;
+    sleepAt: number;
+    wakeAt: number;
+    presence: boolean;
     historyMessages: number;
     maxMessages: number;
     telegramAdmins: string[];
@@ -42,6 +45,26 @@ interface Settings {
   };
   bot: { messageCooldownMin: number; comebackAfterDays: number; welcomeText: string };
   support: { telegram: string; channel: string; termsUrl: string; privacyUrl: string };
+}
+
+/** A time of day stored as minutes past midnight. */
+function TimeField({ label, hint, value, onChange }: { label: string; hint?: string; value: number; onChange: (v: number) => void }) {
+  const m = ((value % 1440) + 1440) % 1440;
+  const text = `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+  return (
+    <Field label={label} hint={hint}>
+      <input
+        type="time"
+        dir="ltr"
+        className="field"
+        value={text}
+        onChange={(e) => {
+          const [h, min] = e.target.value.split(':').map(Number);
+          if (Number.isFinite(h) && Number.isFinite(min)) onChange(h! * 60 + min!);
+        }}
+      />
+    </Field>
+  );
 }
 
 function NumberField({ label, hint, value, onChange }: { label: string; hint?: string; value: number; onChange: (v: number) => void }) {
@@ -322,12 +345,32 @@ export default function SettingsPage() {
           <p className="rounded-xl bg-surface-2 p-3 text-sm leading-7 text-muted sm:col-span-2">
             آقایان، چه تازه ثبت‌نام کرده باشند چه نه، اول همهٔ پروفایل‌های هوش مصنوعی را می‌بینند که هنوز رد نکرده‌اند و بهشان پیام نداده‌اند. بعد بقیهٔ کاربران می‌آیند. خانم‌ها این صف را ندارند.
           </p>
-          <NumberField
-            label="تأخیر پاسخ (ثانیه)"
-            hint="تا همین مقدار هم به‌صورت تصادفی اضافه می‌شود تا جواب فوری و رباتیک نباشد"
-            value={s.ai.replyDelayS}
-            onChange={(v) => setIn('ai', { replyDelayS: v })}
+          <div className="sm:col-span-2">
+            <Toggle
+              checked={s.ai.nightSleep}
+              onChange={(v) => setIn('ai', { nightSleep: v })}
+              label="خواب شبانه (پیام نیمه‌شب صبح جواب می‌گیرد)"
+            />
+          </div>
+          <TimeField
+            label="ساعت خواب (به وقت تهران)"
+            hint="بعد از این ساعت جوابی نمی‌دهند؛ پیام شب، صبح جواب می‌گیرد"
+            value={s.ai.sleepAt}
+            onChange={(v) => setIn('ai', { sleepAt: v })}
           />
+          <TimeField
+            label="ساعت بیدار شدن (به وقت تهران)"
+            hint="ساعت هر پروفایل تا یک ساعت و ربع حول این دو عدد پخش می‌شود تا همه یک‌جور نباشند"
+            value={s.ai.wakeAt}
+            onChange={(v) => setIn('ai', { wakeAt: v })}
+          />
+          <div className="sm:col-span-2">
+            <Toggle
+              checked={s.ai.presence}
+              onChange={(v) => setIn('ai', { presence: v })}
+              label="نشانه‌های حضور (آنلاین بودن، تیک خوانده‌شد، در حال نوشتن)"
+            />
+          </div>
           <NumberField
             label="تعداد پیام‌های اخیر برای مدل"
             hint="چند پیام آخر گفتگو به مدل داده می‌شود تا رشته‌ی حرف را بگیرد"

@@ -18,16 +18,29 @@ process.env.BOT_TOKEN = BOT_TOKEN;
 process.env.BOT_MODE = 'off';
 process.env.DEV_FAKE_TELEGRAM = 'false';
 process.env.LLM_API_KEY = 'test-key';
-process.env.LLM_BASE_URL = 'https://llm.test/v1';
+process.env.LLM_PROVIDER = 'ollama';
+process.env.LLM_BASE_URL = 'https://llm.test';
 process.env.LOG_LEVEL = 'fatal';
 process.env.DATABASE_URL = `postgres://postgres:postgres@localhost:${PG_PORT}/vibe_test`;
 
 // ---- mocks ---------------------------------------------------------------------------------
 const redis = new RedisMock();
 const redisSub = new RedisMock();
+/** Everything the server pushed to a user's app (typing, read receipts, new messages), in order. */
+const published: { to: string; type: string; data: any }[] = [];
+const deliver = redis.publish.bind(redis);
 Object.assign(redis, {
   pfadd: async (key: string, ...members: string[]) => redis.sadd(key, ...members),
   pfcount: async (...keys: string[]) => (await redis.sunion(...keys)).length,
+  publish: async (channel: string, payload: string) => {
+    try {
+      const event = JSON.parse(payload) as { type: string; data: unknown };
+      if (channel.startsWith('u:')) published.push({ to: channel.slice(2), type: event.type, data: event.data });
+    } catch {
+      /* not an app event (the settings channel sends a bare '1') */
+    }
+    return deliver(channel, payload);
+  },
 });
 mock.module('../../src/lib/redis.js', {
   namedExports: {
@@ -52,7 +65,7 @@ mock.module('../../src/lib/storage.js', {
 const botMessages: { userId: string; chatId: string; text: string }[] = [];
 const botUnpins: { chatId: string; messageId: number; delayMs: number }[] = [];
 const wallJobs: { name: string; postId: string }[] = [];
-const jobs: { name: string; matchId?: string; botId?: string; toId?: string }[] = [];
+const jobs: { name: string; matchId?: string; botId?: string; toId?: string; delayMs?: number }[] = [];
 mock.module('../../src/lib/queue.js', {
   namedExports: {
     QUEUE_NAME: 'jobs',
@@ -61,12 +74,13 @@ mock.module('../../src/lib/queue.js', {
     INVITE_QUEUE_NAME: 'tg-invite',
     enqueueWall: async (job: { name: string; postId: string }) => void wallJobs.push(job),
     closeQueue: async () => {},
-    enqueue: async (job: { name: string }) => void jobs.push(job),
+    enqueue: async (job: { name: string }, delayMs = 0) => void jobs.push({ ...job, delayMs }),
     enqueueBotMessage: async (m: { userId: string; chatId: string; text: string }) => void botMessages.push(m),
     enqueueBotMessages: async (ms: { userId: string; chatId: string; text: string }[]) => void botMessages.push(...ms),
     enqueueBotUnpin: async (j: { chatId: string; messageId: number }, delayMs: number) => void botUnpins.push({ ...j, delayMs }),
     enqueueGroupInvite: async () => {},
     enqueueGroupInvites: async () => {},
+    enqueueMutualBroadcast: async () => {},
   },
 });
 
@@ -165,6 +179,21 @@ async function verify(userId: string) {
 }
 
 // ---- tests ---------------------------------------------------------------------------------
+describe('the test harness itself', () => {
+  test('the lib/queue mock covers every export of the real module', async () => {
+    const { readFile } = await import('node:fs/promises');
+    const src = await readFile(new URL('../../src/lib/queue.ts', import.meta.url), 'utf8');
+    const real = [...src.matchAll(/^export (?:async function|function|const) (\w+)/gm)].map((m) => m[1]!);
+    const mocked = await import('../../src/lib/queue.js');
+    const missing = real.filter((name) => !(name in mocked));
+    assert.deepEqual(
+      missing,
+      [],
+      `add these to the mock.module('../../src/lib/queue.js') call at the top of this file, or every test is cancelled at import: ${missing.join(', ')}`,
+    );
+  });
+});
+
 describe('Telegram login', () => {
   test('valid init data creates the account once', async () => {
     const user = { id: 424242, first_name: 'Milad', username: 'milad' };
@@ -892,8 +921,35 @@ describe('the rules of the app', () => {
 });
 
 describe('profiles the app runs itself', () => {
-  /** Stands in for the model gateway: remembers what was asked, answers what the test wants. */
-  function fakeLlm(reply: string | Error) {
+  /**
+   * Human pacing is the whole point of these profiles, but it would also make the suite sit through
+   * every typing indicator, and a run at four in the morning would find them all asleep. The signals
+   * and the night are switched on only in the tests that are about them.
+   */
+  before(async () => {
+    const { saveSettings, getSettings } = await import('../../src/modules/settings/settings.js');
+    const { ai } = await getSettings();
+    await saveSettings({ ai: { ...ai, presence: false, nightSleep: false } }, null);
+  });
+
+  /** Runs one test with different AI settings, and puts the old ones back afterwards. */
+  async function withAi(patch: Record<string, unknown>, fn: () => Promise<void>) {
+    const { saveSettings, getSettings } = await import('../../src/modules/settings/settings.js');
+    const before = (await getSettings()).ai;
+    await saveSettings({ ai: { ...before, ...patch } as never }, null);
+    try {
+      await fn();
+    } finally {
+      await saveSettings({ ai: before }, null);
+    }
+  }
+
+  /**
+   * Stands in for the model: remembers what was asked, answers what the test wants. `shape` is the
+   * wire format — Ollama's `{message:{content}}` by default, or an OpenAI gateway's `{choices}`.
+   * `body` is whatever came back, so a test can hand over a thinking-only or malformed answer.
+   */
+  function fakeLlm(reply: string | Error, opts: { shape?: 'ollama' | 'openai'; body?: unknown; status?: number } = {}) {
     const seen: { url: string; body: any; auth: string | undefined }[] = [];
     const real = globalThis.fetch;
     globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
@@ -904,11 +960,13 @@ describe('profiles the app runs itself', () => {
         body: init?.body ? JSON.parse(String(init.body)) : null,
         auth: new Headers(init?.headers as Record<string, string>).get('authorization') ?? undefined,
       });
-      if (reply instanceof Error) return new Response('model exploded', { status: 500 });
-      return new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content: reply } }] }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
+      if (reply instanceof Error) return new Response('model exploded', { status: opts.status ?? 500 });
+      const body =
+        opts.body ??
+        (opts.shape === 'openai'
+          ? { choices: [{ message: { role: 'assistant', content: reply } }] }
+          : { model: 'test', message: { role: 'assistant', content: reply }, done: true });
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
     }) as typeof globalThis.fetch;
     return { seen, restore: () => void (globalThis.fetch = real) };
   }
@@ -975,10 +1033,12 @@ describe('profiles the app runs itself', () => {
       fake.restore();
     }
     assert.equal(fake.seen.length, 1, 'one call to ollama');
-    assert.equal(fake.seen[0]!.url, 'https://llm.test/v1/chat/completions');
+    assert.equal(fake.seen[0]!.url, 'https://llm.test/api/chat');
     assert.equal(fake.seen[0]!.auth, 'Bearer test-key');
     assert.equal(fake.seen[0]!.body.model, 'test-model:1b', 'her own model wins over the default');
     assert.equal(fake.seen[0]!.body.stream, false);
+    assert.equal(fake.seen[0]!.body.think, false, 'a reasoning model must answer, not think');
+    assert.ok(fake.seen[0]!.body.options.num_predict > 0, 'the answer is capped in tokens');
     assert.equal(fake.seen[0]!.body.messages[0].role, 'system');
     assert.match(fake.seen[0]!.body.messages[0].content, /ساحل/, 'the system prompt says who she is');
     assert.match(fake.seen[0]!.body.messages[0].content, /هوش مصنوعی/, 'and that she never admits to being one');
@@ -1123,7 +1183,7 @@ describe('profiles the app runs itself', () => {
     const { createBot, replyAsBot } = await import('../../src/modules/ai/service.js');
     const { saveSettings, getSettings } = await import('../../src/modules/settings/settings.js');
     const before = (await getSettings()).ai;
-    await saveSettings({ ai: { ...before, maxMessages: 2 } }, null);
+    await saveSettings({ ai: { ...before, maxMessages: 2, presence: true } }, null);
     try {
       const botId = await createBot({ name: 'هستی', gender: 'female', age: 25 }, adminId);
       const him = await login();
@@ -1260,6 +1320,211 @@ describe('profiles the app runs itself', () => {
       globalThis.fetch = realFetch;
       await saveSettings({ ai: before }, null);
     }
+  });
+
+  test('the Ollama adapter speaks its own wire format, and says so when a model only thinks', async () => {
+    const { chat, listModels, LlmError } = await import('../../src/lib/llm.js');
+
+    // an ordinary answer
+    const ok = fakeLlm('سلام');
+    try {
+      assert.equal(await chat([{ role: 'user', content: 'سلام' }], { model: 'm:1b', maxTokens: 90, temperature: 0.7 }), 'سلام');
+    } finally {
+      ok.restore();
+    }
+    assert.equal(ok.seen[0]!.url, 'https://llm.test/api/chat');
+    assert.deepEqual(ok.seen[0]!.body.options, { temperature: 0.7, top_p: 0.95, num_predict: 90 });
+    assert.equal(ok.seen[0]!.body.think, false);
+    assert.equal(ok.seen[0]!.body.max_tokens, undefined, 'max_tokens belongs to the other provider');
+
+    // a reasoning model that spent the whole budget thinking
+    const thinking = fakeLlm('', { body: { message: { role: 'assistant', content: '', thinking: 'hmm' } } });
+    try {
+      await assert.rejects(
+        () => chat([{ role: 'user', content: 'سلام' }], { model: 'm:1b' }),
+        (e: unknown) => e instanceof LlmError && /reasoning only/.test(e.message),
+      );
+    } finally {
+      thinking.restore();
+    }
+
+    // /api/tags is empty or absent on the hosted API: an empty list, not an error
+    const tags = fakeLlm('', { body: { models: [{ name: 'gemma4:31b' }, { model: 'qwen3:8b' }] } });
+    try {
+      assert.deepEqual(await listModels(), ['gemma4:31b', 'qwen3:8b']);
+    } finally {
+      tags.restore();
+    }
+    const missing = fakeLlm(new Error('nope'), { status: 404 });
+    try {
+      assert.deepEqual(await listModels(), [], 'a 404 from /api/tags is an empty list');
+    } finally {
+      missing.restore();
+    }
+  });
+
+  test('she comes online, reads it and types before answering — and the dashboard numbers stay honest', async () => {
+    const adminId = await admin();
+    const { createBot, replyAsBot } = await import('../../src/modules/ai/service.js');
+    const botId = await createBot({ name: 'نگار', gender: 'female', age: 26, model: 'test-model:1b' }, adminId);
+    const him = await login();
+    await onboard(him.token, 'male', 29);
+    const matchId = (await call('POST', '/v1/discover/chat', him.token, { targetId: botId, text: 'سلام نگار' })).body.matchId as string;
+    await sql`UPDATE users SET last_active_at = now() - interval '3 hours' WHERE id = ${botId}`;
+    await redis.del(`ai:seen:${botId}`);
+    await redis.del(`online:${botId}`);
+
+    published.length = 0;
+    const fake = fakeLlm('سلام');
+    await withAi({ presence: true, nightSleep: false }, async () => {
+      try {
+        await replyAsBot(matchId, botId, him.me.id);
+      } finally {
+        fake.restore();
+      }
+    });
+
+    // the green dot, for a while — and nothing that would show up in the admin's counts
+    assert.equal(await redis.exists(`online:${botId}`), 1, 'she shows as online');
+    assert.ok((await redis.ttl(`online:${botId}`)) > 0, 'and goes grey on her own, without being deleted');
+    const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Tehran' }).format(new Date());
+    assert.equal(await redis.sismember(`dau:${day}`, botId), 0, 'she is not counted as an active user');
+    const buckets = await redis.keys('onl:*');
+    for (const b of buckets) assert.equal(await redis.sismember(b, botId), 0, '«online now» on the dashboard is not inflated');
+
+    // his message turned read, and the receipt his app got says up to which one
+    const [his] = await sql<{ id: string }[]>`
+      SELECT max(id)::text AS id FROM messages
+      WHERE match_id = ${matchId} AND sender_id = ${him.me.id} AND NOT ghost AND kind = 'text'`;
+    const receipt = published.find((e) => e.type === 'message.read' && e.to === him.me.id);
+    assert.ok(receipt, 'his ticks turned blue');
+    assert.equal(receipt!.data.userId, botId);
+    assert.ok(BigInt(receipt!.data.upTo as string) >= BigInt(his!.id), 'she read everything he had sent');
+
+    // what reached his app, in order (the system notice about the profile visit is not a signal)
+    const mine = published
+      .filter((e) => e.to === him.me.id && (e.type !== 'message.new' || (e.data.senderId === botId && e.data.kind === 'text')))
+      .map((e) => e.type);
+    const read = mine.indexOf('message.read');
+    const typing = mine.indexOf('typing');
+    const sent = mine.indexOf('message.new');
+    assert.ok(read >= 0 && typing >= 0 && sent >= 0, `all three signals reached him: ${mine.join(',')}`);
+    assert.ok(read < typing && typing < sent, `read, then typing, then the message: ${mine.join(',')}`);
+    assert.equal(published.find((e) => e.type === 'typing')!.data.userId, botId);
+
+    const [seen] = await sql<{ fresh: boolean }[]>`
+      SELECT last_active_at > now() - interval '2 minutes' AS fresh FROM users WHERE id = ${botId}`;
+    assert.equal(seen!.fresh, true, '«آخرین بازدید» moved to just now');
+  });
+
+  test('a message at night is answered in the morning, not at three', async () => {
+    const adminId = await admin();
+    const { createBot, replyAsBot } = await import('../../src/modules/ai/service.js');
+    const { tehran } = await import('../../src/modules/ai/schedule.js');
+    const botId = await createBot({ name: 'هستی', gender: 'female', age: 24 }, adminId);
+    const him = await login();
+    await onboard(him.token, 'male', 28);
+    const matchId = (await call('POST', '/v1/discover/chat', him.token, { targetId: botId, text: 'بیداری؟' })).body.matchId as string;
+
+    // she went to bed an hour ago, whatever the clock happens to say while this test runs
+    // her own bedtime is spread up to an hour and a quarter around the setting, so leave room:
+    // asleep since at least 75 minutes ago, awake again in at least two and a half hours
+    const now = tehran().minutes;
+    const sleepAt = (now - 150 + 1440) % 1440;
+    const wakeAt = (now + 240) % 1440;
+    // the booking made when he wrote is fire-and-forget: let it land before the list is cleared
+    await new Promise((r) => setTimeout(r, 50));
+    jobs.length = 0;
+    const fake = fakeLlm('نباید الان جواب بدم');
+    await withAi({ presence: true, nightSleep: true, sleepAt, wakeAt }, async () => {
+      try {
+        await replyAsBot(matchId, botId, him.me.id);
+      } finally {
+        fake.restore();
+      }
+    });
+    assert.equal(fake.seen.length, 0, 'the model is not even asked');
+    assert.equal(await redis.exists(`online:${botId}`), 0, 'she does not come online in her sleep');
+    const msgs = await call('GET', `/v1/conversations/${matchId}/messages`, him.token);
+    assert.equal(msgs.body.items.filter((m: { senderId: string }) => m.senderId === botId).length, 0, 'she said nothing');
+
+    const again = jobs.find((j) => j.name === 'ai-reply');
+    assert.ok(again, 'the answer is booked again, not thrown away');
+    // her hours put waking three hours out, and she gets to her phone 10–70 minutes after that
+    assert.ok(again!.delayMs! > 2 * 3_600_000, `it waits for the morning, not for minutes: ${again!.delayMs}`);
+    assert.ok(again!.delayMs! < 7 * 3_600_000, `and not for a whole day: ${again!.delayMs}`);
+  });
+
+  test('the clock these profiles live on is Tehran, and each of them keeps its own hours', async () => {
+    const { asleepAt, busyAt, defaultSchedule, nextWake, tehran, tehranAt } = await import('../../src/modules/ai/schedule.js');
+    const hours = { wake: 510, sleep: 1470, busy: [[600, 1020]] as [number, number][], off: [4, 5] };
+
+    const night = tehranAt(new Date(), 0, 3 * 60);
+    const noon = tehranAt(new Date(), 0, 12 * 60);
+    assert.equal(tehran(night).minutes, 180, 'the wall clock is read in Tehran time');
+    assert.equal(asleepAt(hours, night), true, '03:00 is the middle of her night');
+    assert.equal(asleepAt(hours, noon), false);
+    assert.equal(tehran(nextWake(hours, night)).minutes, 510, 'she wakes at 08:30, not at midnight');
+    assert.ok(nextWake(hours, night).getTime() > night.getTime());
+    assert.equal(nextWake(hours, noon).getTime(), noon.getTime(), 'already awake: now');
+    assert.equal(busyAt(hours, noon), tehran(noon).day !== 4 && tehran(noon).day !== 5, 'at work, unless it is the weekend');
+
+    // a night of zero length is how «no sleeping hours at all» is expressed
+    assert.equal(asleepAt({ ...hours, wake: 0, sleep: 0 }, night), false);
+
+    // the same profile keeps the same habits forever; two profiles do not share them
+    const one = '11111111-1111-1111-1111-111111111111';
+    assert.deepEqual(defaultSchedule(one), defaultSchedule(one), 'a restart does not change her hours');
+    const wakes = new Set(
+      ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].map((x) => defaultSchedule(`${x}0000000-0000-0000-0000-000000000000`).wake),
+    );
+    assert.ok(wakes.size > 1, 'they do not all get up at the same minute');
+    for (const w of wakes) assert.ok(w >= 435 && w <= 585, `each wakes somewhere around the hour the admin set: ${w}`);
+  });
+
+  test('a retry of the same booking cannot answer twice, and a message that lands mid-answer is not lost', async () => {
+    const adminId = await admin();
+    const { createBot, replyAsBot } = await import('../../src/modules/ai/service.js');
+    const botId = await createBot({ name: 'ترانه', gender: 'female', age: 25 }, adminId);
+    const him = await login();
+    await onboard(him.token, 'male', 30);
+    const matchId = (await call('POST', '/v1/discover/chat', him.token, { targetId: botId, text: 'سلام' })).body.matchId as string;
+    const say = (text: string) =>
+      call('POST', `/v1/conversations/${matchId}/messages`, him.token, { text, clientId: 'mid' + Math.random().toString(36).slice(2, 12) });
+    const hers = async () =>
+      (
+        await sql<{ n: number }[]>`
+          SELECT count(*)::int AS n FROM messages WHERE match_id = ${matchId} AND sender_id = ${botId} AND kind = 'text'`
+      )[0]!.n;
+
+    const first = fakeLlm('سلام چه خبر');
+    try {
+      await replyAsBot(matchId, botId, him.me.id, undefined, { dueAt: 1_765_000_000_000 });
+    } finally {
+      first.restore();
+    }
+    assert.equal(await hers(), 1);
+
+    // he writes again while that answer is on its way, and the queue retries the same booking:
+    // the client id comes from the booking, so the retry writes over the same row
+    await say('بیداری؟');
+    const retry = fakeLlm('هنوز همونم');
+    try {
+      await replyAsBot(matchId, botId, him.me.id, undefined, { dueAt: 1_765_000_000_000 });
+    } finally {
+      retry.restore();
+    }
+    assert.equal(await hers(), 1, 'a retry of one booking is one answer');
+
+    // and his second message still gets its own answer — the old code saw that she had spoken last
+    // and dropped it on the floor
+    const next = fakeLlm('آره بیدارم');
+    try {
+      await replyAsBot(matchId, botId, him.me.id, undefined, { dueAt: 1_765_000_600_000 });
+    } finally {
+      next.restore();
+    }
+    assert.equal(await hers(), 2, 'nothing of his is left unanswered');
   });
 
   test('a name prefix, quotes and a stage direction are stripped off the answer', async () => {
