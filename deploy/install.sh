@@ -161,7 +161,7 @@ if [[ -z $(get_env LLM_PROVIDER) ]]; then
   set_env LLM_PROVIDER ollama
   set_env LLM_BASE_URL https://ollama.com
   if [[ -n $(get_env LLM_API_KEY) ]]; then
-    warn "the AI profiles now use ollama.com: put a key from https://ollama.com/settings/keys in LLM_API_KEY (the old one will not work)"
+    warn "the AI profiles now use ollama.com; if LLM_API_KEY is still a key for the old gateway, replace it with one from https://ollama.com/settings/keys (panel: «تست مدل» says which it is)"
   fi
   ok "AI profiles now talk to https://ollama.com"
 fi
