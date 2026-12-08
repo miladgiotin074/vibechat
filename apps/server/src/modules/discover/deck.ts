@@ -123,7 +123,8 @@ async function aiLead(userId: string, me: Me, exclude: string[]): Promise<string
   if (!ai.enabled || me.gender !== 'male') return [];
   // these profiles are verified: a deck filtered down to unverified accounts is not led by them
   if (me.pref_verified === 'unverified') return [];
-  return queryAiPeople(userId, me, exclude, 50);
+  if (ai.leadCount <= 0) return [];
+  return queryAiPeople(userId, me, exclude, ai.leadCount);
 }
 
 /**

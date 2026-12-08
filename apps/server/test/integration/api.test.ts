@@ -1898,6 +1898,8 @@ describe('profiles the app runs itself', () => {
     const first = (await call('POST', '/v1/discover/chat', one.token, { targetId: botId, text: 'سلام' })).body.matchId as string;
     const second = (await call('POST', '/v1/discover/chat', two.token, { targetId: botId, text: 'سلام' })).body.matchId as string;
     await new Promise((r) => setTimeout(r, 80));
+    // the ticker claims a turn before running it, which is what clears the due time
+    await sql`UPDATE ai_threads SET next_due_at = NULL WHERE bot_id = ${botId}`;
 
     await withAi({ callsPerHour: 1, summaryEvery: 0 }, async () => {
       const fake = fakeLlm('سلام');

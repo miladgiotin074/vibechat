@@ -68,12 +68,17 @@ export const SettingsSchema = z.object({
   ai: z.object({
     /** Off: AI profiles stay as they are but stop answering and leave discovery. */
     enabled: z.boolean(),
-    /** The model every profile uses unless it names its own (ids come from the provider's /models). */
+    /**
+     * The model every profile uses unless it names its own. The panel lists what this key can
+     * actually reach (Ollama's /api/tags), so the default here is only a starting point — and on
+     * the hosted API the name carries no «-cloud» suffix.
+     */
     model: z.string().max(120),
-    /** An AI profile leads the deck for this long after someone signs up (0 = never). */
-    leadNewcomerHours: z.number().int().min(0).max(24 * 30),
-    /** How many AI profiles at most are put in front of a newcomer. */
-    leadCount: z.number().int().min(0).max(20),
+    /**
+     * How many of these profiles open a man's deck, ahead of everyone else (0 = none, and then
+     * they are ordinary cards in the deck like anyone else).
+     */
+    leadCount: z.number().int().min(0).max(100),
     /**
      * She wrote last and got no answer: how many conversations a day one profile may come back to
      * (0 = never). Once per conversation, only while she is still interested, and only when she is
@@ -159,9 +164,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   verification: { enabled: true, freeMessages: 3 },
   ai: {
     enabled: true,
-    model: 'glm-5.2',
-    leadNewcomerHours: 48,
-    leadCount: 3,
+    model: 'gpt-oss:120b',
+    leadCount: 50,
     followupsPerDay: 2,
     callsPerHour: 300,
     callsPerDay: 3000,

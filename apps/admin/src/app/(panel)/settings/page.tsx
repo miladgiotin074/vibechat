@@ -22,7 +22,6 @@ interface Settings {
   ai: {
     enabled: boolean;
     model: string;
-    leadNewcomerHours: number;
     leadCount: number;
     followupsPerDay: number;
     openersPerDay: number;
@@ -348,8 +347,15 @@ export default function SettingsPage() {
             <input className="field" dir="ltr" value={s.ai.model} onChange={(e) => setIn('ai', { model: e.target.value.trim() })} />
           </Field>
           <p className="rounded-xl bg-surface-2 p-3 text-sm leading-7 text-muted sm:col-span-2">
-            آقایان، چه تازه ثبت‌نام کرده باشند چه نه، اول همهٔ پروفایل‌های هوش مصنوعی را می‌بینند که هنوز رد نکرده‌اند و بهشان پیام نداده‌اند. بعد بقیهٔ کاربران می‌آیند. خانم‌ها این صف را ندارند.
+            آقایان، چه تازه ثبت‌نام کرده باشند چه نه، اول پروفایل‌های هوش مصنوعی را می‌بینند که هنوز رد نکرده‌اند و بهشان پیام نداده‌اند. بعد بقیهٔ کاربران می‌آیند. خانم‌ها این صف را ندارند.
           </p>
+          <NumberField
+            label="چند پروفایل در ابتدای صفحهٔ کشف"
+            hint="۰ = این صف نباشد و مثل بقیهٔ کاربران در دک پخش شوند"
+            value={s.ai.leadCount}
+            onChange={(v) => setIn('ai', { leadCount: v })}
+          />
+          <div />
           <NumberField
             label="سقف درخواست در ساعت"
             hint="مجموع درخواست‌های همهٔ پروفایل‌ها به مدل در هر ساعت (۰ = بی‌سقف). پر که شد، ساکت می‌مانند"
