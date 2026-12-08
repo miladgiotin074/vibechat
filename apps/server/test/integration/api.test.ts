@@ -66,6 +66,8 @@ const botMessages: { userId: string; chatId: string; text: string }[] = [];
 const botUnpins: { chatId: string; messageId: number; delayMs: number }[] = [];
 const wallJobs: { name: string; postId: string }[] = [];
 const jobs: { name: string; matchId?: string; botId?: string; toId?: string; delayMs?: number }[] = [];
+/** AI turns the ticker handed out. */
+const aiTurns: { matchId: string; botId: string; reason: string }[] = [];
 mock.module('../../src/lib/queue.js', {
   namedExports: {
     QUEUE_NAME: 'jobs',
@@ -81,6 +83,8 @@ mock.module('../../src/lib/queue.js', {
     enqueueGroupInvite: async () => {},
     enqueueGroupInvites: async () => {},
     enqueueMutualBroadcast: async () => {},
+    AI_QUEUE_NAME: 'ai',
+    enqueueAiTurn: async (job: { matchId: string; botId: string; reason: string }) => void aiTurns.push(job),
   },
 });
 
@@ -1010,7 +1014,7 @@ describe('profiles the app runs itself', () => {
   test('a newcomer meets them first, and they answer when written to', async () => {
     const adminId = await admin();
     const { createBot } = await import('../../src/modules/ai/service.js');
-    const { replyAsBot } = await import('../../src/modules/ai/service.js');
+    const { replyTurn } = await import('../../src/modules/ai/reply.js');
     const botId = await createBot(
       { name: 'ساحل', gender: 'female', age: 26, bio: 'اهل کوه و قهوه', persona: 'پرانرژی و شوخ', model: 'test-model:1b', style: TERSE },
       adminId,
@@ -1021,20 +1025,25 @@ describe('profiles the app runs itself', () => {
     const deck = await call('GET', '/v1/discover?limit=10', him.token);
     assert.equal(deck.body.items[0]?.id, botId, 'the first card a newcomer sees is one of ours');
 
-    jobs.length = 0;
     const opened = await call('POST', '/v1/discover/chat', him.token, { targetId: botId, text: 'سلام ساحل! کوه رو دوست داری؟' });
     assert.equal(opened.status, 200, JSON.stringify(opened.body));
     const matchId = opened.body.matchId as string;
-    // booking the reply is fire-and-forget, like the Telegram push: give it a tick
-    await new Promise((r) => setTimeout(r, 50));
-    const booked = jobs.find((j) => j.name === 'ai-reply');
-    assert.ok(booked, 'writing to one books a reply');
-    assert.deepEqual([booked!.matchId, booked!.botId, booked!.toId], [matchId, botId, him.me.id]);
+    // booking the answer is fire-and-forget, like the Telegram push: give it a tick
+    await new Promise((r) => setTimeout(r, 80));
+    const [booked] = await sql<{ peer_id: string; reason: string; interest: number; wait: number }[]>`
+      SELECT peer_id, due_reason AS reason, interest, extract(epoch FROM next_due_at - now())::int AS wait
+      FROM ai_threads WHERE match_id = ${matchId} AND bot_id = ${botId}`;
+    assert.ok(booked, 'writing to one opens a conversation on her side');
+    assert.deepEqual([booked!.peer_id, booked!.reason], [him.me.id, 'reply']);
+    assert.ok(booked!.interest > 50, 'a real question about her raised her interest');
+    // a stranger's first message is answered in minutes, never in seconds (and up to twice as long
+    // again if this is one of the hours she is at work)
+    assert.ok(booked!.wait >= 110 && booked!.wait <= 40 * 60, `minutes away, not seconds: ${booked!.wait}s`);
 
     // the worker's side: ask the model, post the answer as her
     const fake = fakeLlm('سلام! 😊 عاشق کوهم، جمعه‌ها می‌رم. تو کدوم مسیرها رو رفتی؟');
     try {
-      await replyAsBot(matchId, botId, him.me.id);
+      await replyTurn(matchId, botId, him.me.id);
     } finally {
       fake.restore();
     }
@@ -1067,7 +1076,7 @@ describe('profiles the app runs itself', () => {
     // she does not answer twice over the same message
     const again = fakeLlm('باید ساکت بمونم');
     try {
-      await replyAsBot(matchId, botId, him.me.id);
+      await replyTurn(matchId, botId, him.me.id);
     } finally {
       again.restore();
     }
@@ -1076,7 +1085,8 @@ describe('profiles the app runs itself', () => {
 
   test('the first answer is told to stay cool, a later one may warm up, and both get the spoken-Persian rules', async () => {
     const adminId = await admin();
-    const { createBot, replyAsBot } = await import('../../src/modules/ai/service.js');
+    const { createBot } = await import('../../src/modules/ai/service.js');
+    const { replyTurn } = await import('../../src/modules/ai/reply.js');
     const botId = await createBot({ name: 'پریا', gender: 'female', age: 25, persona: 'مهربون ولی محتاط' }, adminId);
     const him = await login();
     await onboard(him.token, 'male', 27);
@@ -1086,7 +1096,7 @@ describe('profiles the app runs itself', () => {
 
     const first = fakeLlm('سلام، ممنون. خودت چطوری؟');
     try {
-      await replyAsBot(matchId, botId, him.me.id);
+      await replyTurn(matchId, botId, him.me.id);
     } finally {
       first.restore();
     }
@@ -1104,7 +1114,7 @@ describe('profiles the app runs itself', () => {
       assert.equal((await say(`پیام ${i}`)).status, 200);
       const more = fakeLlm(`جواب ${i}`);
       try {
-        await replyAsBot(matchId, botId, him.me.id);
+        await replyTurn(matchId, botId, him.me.id);
       } finally {
         more.restore();
       }
@@ -1112,7 +1122,7 @@ describe('profiles the app runs itself', () => {
     assert.equal((await say('خب بگو از خودت')).status, 200);
     const later = fakeLlm('من که گفتم 😄');
     try {
-      await replyAsBot(matchId, botId, him.me.id);
+      await replyTurn(matchId, botId, him.me.id);
     } finally {
       later.restore();
     }
@@ -1123,7 +1133,8 @@ describe('profiles the app runs itself', () => {
 
   test('an answer may arrive as two short messages, and a run of messages gets quoted', async () => {
     const adminId = await admin();
-    const { createBot, replyAsBot } = await import('../../src/modules/ai/service.js');
+    const { createBot } = await import('../../src/modules/ai/service.js');
+    const { replyTurn } = await import('../../src/modules/ai/reply.js');
     const botId = await createBot({ name: 'ترانه', gender: 'female', age: 26 }, adminId);
     const him = await login();
     await onboard(him.token, 'male', 30);
@@ -1134,7 +1145,7 @@ describe('profiles the app runs itself', () => {
     // her first answer, split in two by a blank line
     const two = fakeLlm('سلام\n\nخودت چیکار می‌کنی؟');
     try {
-      await replyAsBot(matchId, botId, him.me.id);
+      await replyTurn(matchId, botId, him.me.id);
     } finally {
       two.restore();
     }
@@ -1157,7 +1168,7 @@ describe('profiles the app runs itself', () => {
     await say('کجای تهرانی؟');
     const run = fakeLlm('نمی‌گم');
     try {
-      await replyAsBot(matchId, botId, him.me.id);
+      await replyTurn(matchId, botId, him.me.id);
     } finally {
       run.restore();
     }
@@ -1168,7 +1179,8 @@ describe('profiles the app runs itself', () => {
 
   test('each profile is told how she herself writes, not one rule for all of them', async () => {
     const adminId = await admin();
-    const { createBot, replyAsBot } = await import('../../src/modules/ai/service.js');
+    const { createBot } = await import('../../src/modules/ai/service.js');
+    const { replyTurn } = await import('../../src/modules/ai/reply.js');
 
     /** The system prompt this profile is given on her first answer. */
     const promptFor = async (style: Record<string, unknown>, traits?: Record<string, unknown>) => {
@@ -1178,7 +1190,7 @@ describe('profiles the app runs itself', () => {
       const matchId = (await call('POST', '/v1/discover/chat', him.token, { targetId: botId, text: 'سلام شیدا' })).body.matchId as string;
       const fake = fakeLlm('سلام');
       try {
-        await replyAsBot(matchId, botId, him.me.id);
+        await replyTurn(matchId, botId, him.me.id);
       } finally {
         fake.restore();
       }
@@ -1204,7 +1216,8 @@ describe('profiles the app runs itself', () => {
 
   test('it types first, drops the punctuation, and gives up after the message ceiling', async () => {
     const adminId = await admin();
-    const { createBot, replyAsBot } = await import('../../src/modules/ai/service.js');
+    const { createBot } = await import('../../src/modules/ai/service.js');
+    const { replyTurn } = await import('../../src/modules/ai/reply.js');
     const { saveSettings, getSettings } = await import('../../src/modules/settings/settings.js');
     const before = (await getSettings()).ai;
     await saveSettings({ ai: { ...before, maxMessages: 2, presence: true } }, null);
@@ -1228,7 +1241,7 @@ describe('profiles the app runs itself', () => {
 
       const fake = fakeLlm('سلام. خوبم، ممنون! تو چطوری؟');
       try {
-        await replyAsBot(matchId, botId, him.me.id);
+        await replyTurn(matchId, botId, him.me.id);
       } finally {
         fake.restore();
         redisSub.off('message', onEvent);
@@ -1244,14 +1257,14 @@ describe('profiles the app runs itself', () => {
       assert.equal((await say('هوی')).status, 200);
       const second = fakeLlm('بله');
       try {
-        await replyAsBot(matchId, botId, him.me.id);
+        await replyTurn(matchId, botId, him.me.id);
       } finally {
         second.restore();
       }
       assert.equal((await say('هنوز هستی؟')).status, 200);
       const third = fakeLlm('نباید جواب بدم');
       try {
-        await replyAsBot(matchId, botId, him.me.id);
+        await replyTurn(matchId, botId, him.me.id);
       } finally {
         third.restore();
       }
@@ -1389,7 +1402,8 @@ describe('profiles the app runs itself', () => {
 
   test('she comes online, reads it and types before answering — and the dashboard numbers stay honest', async () => {
     const adminId = await admin();
-    const { createBot, replyAsBot } = await import('../../src/modules/ai/service.js');
+    const { createBot } = await import('../../src/modules/ai/service.js');
+    const { replyTurn } = await import('../../src/modules/ai/reply.js');
     const botId = await createBot({ name: 'نگار', gender: 'female', age: 26, model: 'test-model:1b', style: TERSE }, adminId);
     const him = await login();
     await onboard(him.token, 'male', 29);
@@ -1402,7 +1416,7 @@ describe('profiles the app runs itself', () => {
     const fake = fakeLlm('سلام');
     await withAi({ presence: true, nightSleep: false }, async () => {
       try {
-        await replyAsBot(matchId, botId, him.me.id);
+        await replyTurn(matchId, botId, him.me.id);
       } finally {
         fake.restore();
       }
@@ -1443,7 +1457,8 @@ describe('profiles the app runs itself', () => {
 
   test('a message at night is answered in the morning, not at three', async () => {
     const adminId = await admin();
-    const { createBot, replyAsBot } = await import('../../src/modules/ai/service.js');
+    const { createBot } = await import('../../src/modules/ai/service.js');
+    const { replyTurn } = await import('../../src/modules/ai/reply.js');
     const { tehran } = await import('../../src/modules/ai/schedule.js');
     const botId = await createBot({ name: 'هستی', gender: 'female', age: 24 }, adminId);
     const him = await login();
@@ -1456,13 +1471,14 @@ describe('profiles the app runs itself', () => {
     const now = tehran().minutes;
     const sleepAt = (now - 150 + 1440) % 1440;
     const wakeAt = (now + 240) % 1440;
-    // the booking made when he wrote is fire-and-forget: let it land before the list is cleared
-    await new Promise((r) => setTimeout(r, 50));
-    jobs.length = 0;
+    await new Promise((r) => setTimeout(r, 80));
+    // the ticker has claimed the turn — that is what clears the due time — and now the worker runs
+    // it and finds her asleep
+    await sql`UPDATE ai_threads SET next_due_at = NULL WHERE match_id = ${matchId} AND bot_id = ${botId}`;
     const fake = fakeLlm('نباید الان جواب بدم');
     await withAi({ presence: true, nightSleep: true, sleepAt, wakeAt }, async () => {
       try {
-        await replyAsBot(matchId, botId, him.me.id);
+        await replyTurn(matchId, botId, him.me.id);
       } finally {
         fake.restore();
       }
@@ -1472,11 +1488,14 @@ describe('profiles the app runs itself', () => {
     const msgs = await call('GET', `/v1/conversations/${matchId}/messages`, him.token);
     assert.equal(msgs.body.items.filter((m: { senderId: string }) => m.senderId === botId).length, 0, 'she said nothing');
 
-    const again = jobs.find((j) => j.name === 'ai-reply');
-    assert.ok(again, 'the answer is booked again, not thrown away');
-    // her hours put waking three hours out, and she gets to her phone 10–70 minutes after that
-    assert.ok(again!.delayMs! > 2 * 3_600_000, `it waits for the morning, not for minutes: ${again!.delayMs}`);
-    assert.ok(again!.delayMs! < 7 * 3_600_000, `and not for a whole day: ${again!.delayMs}`);
+    const [again] = await sql<{ wait: number; reason: string }[]>`
+      SELECT extract(epoch FROM next_due_at - now())::int AS wait, due_reason AS reason
+      FROM ai_threads WHERE match_id = ${matchId} AND bot_id = ${botId}`;
+    assert.ok(again?.wait, 'the answer is booked again, not thrown away');
+    assert.equal(again!.reason, 'reply');
+    // her hours put waking four hours out, and she gets to her phone 10–70 minutes after that
+    assert.ok(again!.wait > 2 * 3600, `it waits for the morning, not for minutes: ${again!.wait}s`);
+    assert.ok(again!.wait < 7 * 3600, `and not for a whole day: ${again!.wait}s`);
   });
 
   test('the clock these profiles live on is Tehran, and each of them keeps its own hours', async () => {
@@ -1508,7 +1527,8 @@ describe('profiles the app runs itself', () => {
 
   test('a retry of the same booking cannot answer twice, and a message that lands mid-answer is not lost', async () => {
     const adminId = await admin();
-    const { createBot, replyAsBot } = await import('../../src/modules/ai/service.js');
+    const { createBot } = await import('../../src/modules/ai/service.js');
+    const { replyTurn } = await import('../../src/modules/ai/reply.js');
     const botId = await createBot({ name: 'ترانه', gender: 'female', age: 25, style: TERSE }, adminId);
     const him = await login();
     await onboard(him.token, 'male', 30);
@@ -1523,7 +1543,7 @@ describe('profiles the app runs itself', () => {
 
     const first = fakeLlm('سلام چه خبر');
     try {
-      await replyAsBot(matchId, botId, him.me.id, undefined, { dueAt: 1_765_000_000_000 });
+      await replyTurn(matchId, botId, him.me.id, 1_765_000_000_000);
     } finally {
       first.restore();
     }
@@ -1534,7 +1554,7 @@ describe('profiles the app runs itself', () => {
     await say('بیداری؟');
     const retry = fakeLlm('هنوز همونم');
     try {
-      await replyAsBot(matchId, botId, him.me.id, undefined, { dueAt: 1_765_000_000_000 });
+      await replyTurn(matchId, botId, him.me.id, 1_765_000_000_000);
     } finally {
       retry.restore();
     }
@@ -1544,7 +1564,7 @@ describe('profiles the app runs itself', () => {
     // and dropped it on the floor
     const next = fakeLlm('آره بیدارم');
     try {
-      await replyAsBot(matchId, botId, him.me.id, undefined, { dueAt: 1_765_000_600_000 });
+      await replyTurn(matchId, botId, him.me.id, 1_765_000_600_000);
     } finally {
       next.restore();
     }
@@ -1553,7 +1573,8 @@ describe('profiles the app runs itself', () => {
 
   test('a phone number is cut out, and «I am a language model» is never sent at all', async () => {
     const adminId = await admin();
-    const { createBot, replyAsBot } = await import('../../src/modules/ai/service.js');
+    const { createBot } = await import('../../src/modules/ai/service.js');
+    const { replyTurn } = await import('../../src/modules/ai/reply.js');
     const him = await login();
     await onboard(him.token, 'male', 31);
 
@@ -1562,7 +1583,7 @@ describe('profiles the app runs itself', () => {
       const matchId = (await call('POST', '/v1/discover/chat', him.token, { targetId: botId, text: 'سلام' })).body.matchId as string;
       const fake = fakeLlm(reply);
       try {
-        await replyAsBot(matchId, botId, him.me.id);
+        await replyTurn(matchId, botId, him.me.id);
       } finally {
         fake.restore();
       }
@@ -1586,7 +1607,8 @@ describe('profiles the app runs itself', () => {
 
   test('now and then an answer comes as two messages, a moment apart', async () => {
     const adminId = await admin();
-    const { createBot, replyAsBot } = await import('../../src/modules/ai/service.js');
+    const { createBot } = await import('../../src/modules/ai/service.js');
+    const { replyTurn } = await import('../../src/modules/ai/reply.js');
     // twoParts = 1: this profile always sends the second thought separately
     const botId = await createBot(
       { name: 'لاله', gender: 'female', age: 27, style: { ...TERSE, punctuation: 1, words: [4, 20], twoParts: 1 } },
@@ -1597,7 +1619,7 @@ describe('profiles the app runs itself', () => {
     const matchId = (await call('POST', '/v1/discover/chat', him.token, { targetId: botId, text: 'سلام' })).body.matchId as string;
     const fake = fakeLlm('سلام خوبی؟ منم تازه رسیدم خونه');
     try {
-      await replyAsBot(matchId, botId, him.me.id);
+      await replyTurn(matchId, botId, him.me.id);
     } finally {
       fake.restore();
     }
@@ -1614,9 +1636,100 @@ describe('profiles the app runs itself', () => {
     assert.equal(hers[1]!.replyTo, null, 'her own second message is not a reply to him');
   });
 
+  test('how long she takes depends on how the conversation is going', async () => {
+    const { nextReplyAt, shouldIgnore, scoreMessage, nextState } = await import('../../src/modules/ai/behaviour.js');
+    // a profile with no night and no working hours, so only the conversation decides
+    const always = { wake: 0, sleep: 0, busy: [] as [number, number][], off: [] as number[] };
+    const mid = () => 0.5;
+    const bucket = (interest: number, over: Record<string, unknown> = {}) =>
+      nextReplyAt(always, { interest, firstReply: false, peerGapMs: 30_000, rand: mid, ...over }).bucket;
+
+    assert.equal(bucket(80), 'instant', 'he answered in seconds and she is interested');
+    assert.equal(bucket(80, { firstReply: true }), 'normal', 'but her very first word is never instant');
+    assert.equal(bucket(80, { peerGapMs: 20 * 60_000 }), 'quick', 'he took twenty minutes, so she will not answer in ten seconds');
+    assert.equal(bucket(55), 'quick');
+    assert.equal(bucket(35), 'normal');
+    assert.equal(bucket(10), 'slow');
+
+    // nothing ever waits more than six hours, however badly it is going
+    const worst = nextReplyAt(always, { interest: 0, firstReply: false, peerGapMs: 5 * 3_600_000, rand: () => 0.999 });
+    assert.ok(worst.at.getTime() - Date.now() <= 6 * 3_600_000 + 2000, 'six hours is the ceiling');
+
+    // whether she answers at all
+    assert.equal(shouldIgnore({ interest: 70, firstMessage: false, ignoredInARow: 0, rand: () => 0 }), false, 'a good conversation always gets an answer');
+    assert.equal(shouldIgnore({ interest: 20, firstMessage: false, ignoredInARow: 0, rand: () => 0.1 }), true, 'a dull one does not always');
+    assert.equal(shouldIgnore({ interest: 20, firstMessage: true, ignoredInARow: 0, rand: () => 0 }), false, 'never the first message');
+    assert.equal(shouldIgnore({ interest: 20, firstMessage: false, ignoredInARow: 1, rand: () => 0 }), false, 'and never twice running');
+
+    // what a message is worth
+    assert.ok(scoreMessage('تو کجا زندگی میکنی؟ منم تهرانم و کار میکنم', {}) > 0, 'a real question about her');
+    assert.ok(scoreMessage('سلام', {}) < 0, '«سلام» again, and nothing else');
+    assert.ok(scoreMessage('شمارتو بده', { asksForContact: true }) <= -15, 'asking for her number');
+    assert.ok(scoreMessage('***', { rude: true }) <= -25, 'an insult');
+    assert.ok(scoreMessage('خوبی؟', { silentDays: 9 }) < scoreMessage('خوبی؟', { silentDays: 0 }), 'a week of silence costs him');
+
+    // and where the conversation stands
+    assert.equal(nextState(60, 0, 'active'), 'active');
+    assert.equal(nextState(20, 0, 'active'), 'fading');
+    assert.equal(nextState(5, 0, 'fading'), 'done');
+    assert.equal(nextState(80, 4, 'active'), 'done', 'four unanswered in a row and she has left');
+    assert.equal(nextState(80, 0, 'blocked'), 'blocked', 'a closed conversation stays closed');
+  });
+
+  test('two ticks at the same moment never take the same turn', async () => {
+    const adminId = await admin();
+    const { createBot } = await import('../../src/modules/ai/service.js');
+    const { claimDue } = await import('../../src/modules/ai/memory.js');
+    const botId = await createBot({ name: 'ویدا', gender: 'female', age: 28, style: TERSE }, adminId);
+    const him = await login();
+    await onboard(him.token, 'male', 30);
+    const matchId = (await call('POST', '/v1/discover/chat', him.token, { targetId: botId, text: 'سلام ویدا' })).body.matchId as string;
+    await new Promise((r) => setTimeout(r, 80));
+    await sql`UPDATE ai_threads SET next_due_at = now() - interval '1 minute' WHERE match_id = ${matchId} AND bot_id = ${botId}`;
+
+    const [a, b] = await Promise.all([claimDue(50), claimDue(50)]);
+    const mine = [...a, ...b].filter((c) => c.match_id === matchId);
+    assert.equal(mine.length, 1, 'exactly one tick got the turn');
+    assert.deepEqual([mine[0]!.bot_id, mine[0]!.peer_id, mine[0]!.due_reason], [botId, him.me.id, 'reply']);
+    const [row] = await sql<{ due: Date | null }[]>`
+      SELECT next_due_at AS due FROM ai_threads WHERE match_id = ${matchId} AND bot_id = ${botId}`;
+    assert.equal(row!.due, null, 'and the conversation is no longer owed anything');
+  });
+
+  test('an insult ends it: she stops answering that conversation for good', async () => {
+    const adminId = await admin();
+    const { createBot } = await import('../../src/modules/ai/service.js');
+    const { saveSettings, getSettings } = await import('../../src/modules/settings/settings.js');
+    const words = (await getSettings()).bannedWords;
+    await saveSettings({ bannedWords: [...words, 'خفه'] }, null);
+    try {
+      const botId = await createBot({ name: 'رزا', gender: 'female', age: 26, style: TERSE }, adminId);
+      const him = await login();
+      await onboard(him.token, 'male', 33);
+      const matchId = (await call('POST', '/v1/discover/chat', him.token, { targetId: botId, text: 'سلام رزا' })).body.matchId as string;
+      await new Promise((r) => setTimeout(r, 80));
+
+      const say = (text: string) =>
+        call('POST', `/v1/conversations/${matchId}/messages`, him.token, { text, clientId: 'r' + Math.random().toString(36).slice(2, 12) });
+      // the app stars the word out, which is also how she knows what she was called
+      for (let i = 0; i < 3; i++) {
+        await say('خفه شو دیگه');
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      const [thread] = await sql<{ state: string; interest: number; due: Date | null }[]>`
+        SELECT state, interest, next_due_at AS due FROM ai_threads WHERE match_id = ${matchId} AND bot_id = ${botId}`;
+      assert.equal(thread!.interest, 0, 'there is nothing left of her interest');
+      assert.equal(thread!.state, 'done');
+      assert.equal(thread!.due, null, 'and nothing is owed: she does not answer this one again');
+    } finally {
+      await saveSettings({ bannedWords: words }, null);
+    }
+  });
+
   test('a name prefix, quotes and a stage direction are stripped off the answer', async () => {
     const adminId = await admin();
-    const { createBot, replyAsBot } = await import('../../src/modules/ai/service.js');
+    const { createBot } = await import('../../src/modules/ai/service.js');
+    const { replyTurn } = await import('../../src/modules/ai/reply.js');
     const botId = await createBot({ name: 'آیدا', gender: 'female', age: 25, persona: 'آرام', style: TERSE }, adminId);
     const him = await login();
     await onboard(him.token, 'male', 31);
@@ -1624,7 +1737,7 @@ describe('profiles the app runs itself', () => {
 
     const fake = fakeLlm('آیدا: *لبخند می‌زند* «سلام! چه خبر؟»');
     try {
-      await replyAsBot(matchId, botId, him.me.id);
+      await replyTurn(matchId, botId, him.me.id);
     } finally {
       fake.restore();
     }
@@ -1634,7 +1747,8 @@ describe('profiles the app runs itself', () => {
 
   test('when the model fails, nothing is posted and the error is kept for the panel', async () => {
     const adminId = await admin();
-    const { createBot, replyAsBot } = await import('../../src/modules/ai/service.js');
+    const { createBot } = await import('../../src/modules/ai/service.js');
+    const { replyTurn } = await import('../../src/modules/ai/reply.js');
     const botId = await createBot({ name: 'مهتاب', gender: 'female', age: 27 }, adminId);
     const him = await login();
     await onboard(him.token, 'male', 28);
@@ -1642,7 +1756,7 @@ describe('profiles the app runs itself', () => {
 
     const fake = fakeLlm(new Error('boom'));
     try {
-      await assert.rejects(() => replyAsBot(matchId, botId, him.me.id));
+      await assert.rejects(() => replyTurn(matchId, botId, him.me.id));
     } finally {
       fake.restore();
     }

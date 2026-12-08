@@ -15,8 +15,23 @@ import {
   type Scheduled,
 } from './jobs.js';
 import { closeDb, waitForDatabase } from './lib/db.js';
-import { BOT_QUEUE_NAME, type BotMessage, type BotUnpin, closeQueue, INVITE_QUEUE_NAME, type InviteJob, type JobData, QUEUE_NAME, WALL_QUEUE_NAME, type WallJob } from './lib/queue.js';
-import { replyAsBot } from './modules/ai/service.js';
+import {
+  AI_QUEUE_NAME,
+  type AiJob,
+  BOT_QUEUE_NAME,
+  type BotMessage,
+  type BotUnpin,
+  closeQueue,
+  enqueueAiTurn,
+  INVITE_QUEUE_NAME,
+  type InviteJob,
+  type JobData,
+  QUEUE_NAME,
+  WALL_QUEUE_NAME,
+  type WallJob,
+} from './lib/queue.js';
+import { claimDue } from './modules/ai/memory.js';
+import { runTurn } from './modules/ai/reply.js';
 import { matchCare } from './modules/chat/jobs.js';
 import { trustSweep } from './modules/safety/service.js';
 import { expirePosts } from './modules/wall/service.js';
@@ -44,8 +59,8 @@ async function handle(job: Job<JobData | Scheduled>) {
       return accountDeleted(data.userId);
     case 'announce':
       return announce(data.announcementId, log);
-    case 'ai-reply':
-      return replyAsBot(data.matchId, data.botId, data.toId, log, { dueAt: data.dueAt, deferrals: data.deferrals });
+    case 'ai-tick':
+      return handOutAiTurns();
     case 'daily-stats':
       return dailyStats();
     case 'cleanup':
@@ -66,6 +81,24 @@ async function handle(job: Job<JobData | Scheduled>) {
   }
 }
 
+/**
+ * Every minute: take the conversations whose turn has come due and put each on the AI queue. The
+ * claim is a single UPDATE, so two workers ticking at the same moment never take the same one.
+ */
+async function handOutAiTurns() {
+  const due = await claimDue(50);
+  for (const claim of due) {
+    await enqueueAiTurn({
+      matchId: claim.match_id,
+      botId: claim.bot_id,
+      toId: claim.peer_id,
+      reason: claim.due_reason,
+      dueAt: new Date(claim.due_at).getTime(),
+    });
+  }
+  if (due.length) log.info({ turns: due.length }, 'ai turns due');
+}
+
 const queue = new Queue(QUEUE_NAME, { connection: bullConnection() });
 await queue.upsertJobScheduler('daily-stats', { every: 10 * 60_000 }, { name: 'daily-stats', data: { name: 'daily-stats' } });
 await queue.upsertJobScheduler('cleanup', { every: 60 * 60_000 }, { name: 'cleanup', data: { name: 'cleanup' } });
@@ -73,11 +106,25 @@ await queue.upsertJobScheduler('wall-expire', { every: 5 * 60_000 }, { name: 'wa
 await queue.upsertJobScheduler('match-care', { every: 15 * 60_000 }, { name: 'match-care', data: { name: 'match-care' } });
 await queue.upsertJobScheduler('trust-sweep', { every: 60 * 60_000 }, { name: 'trust-sweep', data: { name: 'trust-sweep' } });
 await queue.upsertJobScheduler('tg-invite-recover', { every: 60_000 }, { name: 'tg-invite-recover', data: { name: 'tg-invite-recover' } });
+await queue.upsertJobScheduler('ai-tick', { every: 60_000 }, { name: 'ai-tick', data: { name: 'ai-tick' } });
 // 18:00 Tehran time: the evening is when people open dating apps
 await queue.upsertJobScheduler('comeback', { pattern: '0 18 * * *', tz: 'Asia/Tehran' }, { name: 'comeback', data: { name: 'comeback' } });
 
 const worker = new Worker(QUEUE_NAME, handle, { connection: bullConnection(), concurrency: 4 });
 worker.on('failed', (job, err) => log.error({ job: job?.name, err }, 'job failed'));
+
+/**
+ * One conversation at a time per slot, and a turn holds its slot for as long as the model takes plus
+ * the seconds of «در حال نوشتن…» that follow — which is why this is not the shared queue.
+ */
+const aiWorker = new Worker<AiJob>(AI_QUEUE_NAME, (job) => runTurn({
+  match_id: job.data.matchId,
+  bot_id: job.data.botId,
+  peer_id: job.data.toId,
+  due_reason: job.data.reason,
+  due_at: new Date(job.data.dueAt),
+}, log), { connection: bullConnection(), concurrency: 6 });
+aiWorker.on('failed', (job, err) => log.warn({ match: job?.data.matchId, err: err.message }, 'ai turn failed'));
 
 /**
  * Telegram allows ~30 messages/second per bot. The limiter is global across every worker instance
@@ -125,7 +172,7 @@ inviteWorker.on('failed', (job, err) => log.error({ run: job?.data.runId, err },
 log.info('worker started');
 
 async function shutdown() {
-  await Promise.allSettled([worker.close(), botWorker.close(), wallWorker.close(), inviteWorker.close()]);
+  await Promise.allSettled([worker.close(), botWorker.close(), wallWorker.close(), inviteWorker.close(), aiWorker.close()]);
   await Promise.allSettled([queue.close(), closeQueue()]);
   await Promise.allSettled([closeRedis(), closeDb()]);
   process.exit(0);

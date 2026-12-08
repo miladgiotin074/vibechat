@@ -10,21 +10,34 @@ export const BOT_QUEUE_NAME = 'bot';
 export const WALL_QUEUE_NAME = 'wall';
 /** MTProto group invites. Separate so a long run cannot block cleanup, AI replies, or broadcasts. */
 export const INVITE_QUEUE_NAME = 'tg-invite';
+/**
+ * Conversations the app's own profiles are having. Its own queue because a turn holds its worker for
+ * as long as the model takes plus the time it would take to type the answer — on the shared queue
+ * that was four slots, which capped the whole app at a dozen answers a minute and delayed everything
+ * else behind them.
+ */
+export const AI_QUEUE_NAME = 'ai';
 
 export type InviteJob = { runId?: string; broadcastId?: string };
 
 export type WallJob = { name: 'wall-publish'; postId: string } | { name: 'wall-sync'; postId: string };
 
+/** One claimed turn: she owes this conversation a reply, a follow-up, or the first word. */
+export interface AiJob {
+  matchId: string;
+  botId: string;
+  toId: string;
+  reason: 'reply' | 'followup' | 'open';
+  /** When the turn was due. The answer's client id comes from it, so one turn is one answer. */
+  dueAt: number;
+}
+
 export type JobData =
   | { name: 'delete-objects'; keys: string[] }
   | { name: 'account-deleted'; userId: string }
   | { name: 'announce'; announcementId: string }
-  /**
-   * Someone wrote to an AI profile: ask the model and post the answer as that profile. `dueAt` is
-   * when the answer was booked for — the answer's client id comes from it, so a retry cannot post
-   * twice. `deferrals` counts how often it has been pushed to the next waking hour.
-   */
-  | { name: 'ai-reply'; matchId: string; botId: string; toId: string; dueAt?: number; deferrals?: number }
+  /** Every 60 seconds: hand out the AI turns that have come due. */
+  | { name: 'ai-tick' }
   /** MTProto: invite mutual contacts into a group for one stored session (one run row). */
   | { name: 'tg-group-invite'; runId: string }
   /** Pick up invite runs whose worker died mid-batch. */
@@ -62,6 +75,7 @@ export interface BotUnpin {
 }
 
 let queue: Queue | null = null;
+let aiQueue: Queue | null = null;
 let botQueue: Queue | null = null;
 let wallQueue: Queue | null = null;
 let inviteQueue: Queue | null = null;
@@ -72,6 +86,21 @@ function getQueue(): Queue {
     defaultJobOptions: { attempts: 5, backoff: { type: 'exponential', delay: 5_000 }, removeOnComplete: 1000, removeOnFail: 5000 },
   });
   return queue;
+}
+
+function getAiQueue(): Queue {
+  // attempts: 1 — a turn that fails books itself again from the conversation's own row, so BullMQ
+  // must not also retry it (two paths to the same answer is how you post it twice)
+  aiQueue ??= new Queue(AI_QUEUE_NAME, {
+    connection: bullConnection(),
+    defaultJobOptions: { attempts: 1, removeOnComplete: 500, removeOnFail: 1000 },
+  });
+  return aiQueue;
+}
+
+/** One entry per claimed turn; the id is the turn, so the same claim cannot be queued twice. */
+export async function enqueueAiTurn(job: AiJob) {
+  await getAiQueue().add('turn', job, { jobId: `ai-${job.matchId}-${job.botId}-${job.dueAt}` });
 }
 
 function getBotQueue(): Queue {
@@ -167,5 +196,5 @@ export async function enqueueBotMessages(msgs: BotMessage[]) {
 }
 
 export async function closeQueue() {
-  await Promise.allSettled([queue?.close(), botQueue?.close(), wallQueue?.close(), inviteQueue?.close()]);
+  await Promise.allSettled([queue?.close(), botQueue?.close(), wallQueue?.close(), inviteQueue?.close(), aiQueue?.close()]);
 }

@@ -113,11 +113,6 @@ mock.module('../src/lib/queue.js', {
       if (job.name === 'delete-objects' && job.keys) await storage.deleteObjects(job.keys);
       if (job.name === 'account-deleted' && job.userId) await jobs.accountDeleted(job.userId);
       if (job.name === 'announce' && job.announcementId) void jobs.announce(job.announcementId);
-      if (job.name === 'ai-reply' && job.matchId && job.botId && job.toId) {
-        const { replyAsBot } = await import('../src/modules/ai/service.js');
-        const { matchId, botId, toId } = job;
-        setTimeout(() => void replyAsBot(matchId, botId, toId).catch((e: Error) => console.warn('[ai] reply failed:', e.message)), delayMs).unref();
-      }
     },
     enqueueBotMessage: async (msg: BotMessage) => void sendNow(msg),
     enqueueBotMessages: async (msgs: BotMessage[]) => {
@@ -182,6 +177,17 @@ setInterval(() => void wall.expirePosts().catch(() => {}), 60_000);
 // the rest of the worker's schedule, at a development pace
 const chatJobs = await import('../src/modules/chat/jobs.js');
 const safety = await import('../src/modules/safety/service.js');
+// the AI profiles' own ticker: conversations whose turn has come due. Every 20 seconds here, so a
+// development delay of a minute or two is not spent staring at the screen.
+const aiMemory = await import('../src/modules/ai/memory.js');
+const aiReply = await import('../src/modules/ai/reply.js');
+setInterval(() => {
+  void (async () => {
+    for (const claim of await aiMemory.claimDue(20)) {
+      await aiReply.runTurn(claim).catch((e: Error) => console.warn('[ai] turn failed:', e.message));
+    }
+  })().catch(() => {});
+}, 20_000);
 setInterval(() => void chatJobs.matchCare().catch(() => {}), 5 * 60_000);
 setInterval(() => void safety.trustSweep().catch(() => {}), 10 * 60_000);
 

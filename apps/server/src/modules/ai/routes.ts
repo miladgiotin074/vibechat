@@ -10,7 +10,8 @@ import { savePhotoFor } from '../profile/routes.js';
 import { getSettings } from '../settings/settings.js';
 import { inventCharacter } from './character.js';
 import { normalizeSchedule } from './schedule.js';
-import { createBot, deleteBot, getBot, listBots, styleOf, testModel, updateBot } from './service.js';
+import { styleOf } from './reply.js';
+import { createBot, deleteBot, getBot, listBots, testModel, updateBot } from './service.js';
 
 /**
  * What the panel sees. `style` and `schedule` are the values actually in use — her own where she has
