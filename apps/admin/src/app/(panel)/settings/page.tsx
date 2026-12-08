@@ -24,6 +24,7 @@ interface Settings {
     model: string;
     leadNewcomerHours: number;
     leadCount: number;
+    followupsPerDay: number;
     nightSleep: boolean;
     sleepAt: number;
     wakeAt: number;
@@ -345,6 +346,13 @@ export default function SettingsPage() {
           <p className="rounded-xl bg-surface-2 p-3 text-sm leading-7 text-muted sm:col-span-2">
             آقایان، چه تازه ثبت‌نام کرده باشند چه نه، اول همهٔ پروفایل‌های هوش مصنوعی را می‌بینند که هنوز رد نکرده‌اند و بهشان پیام نداده‌اند. بعد بقیهٔ کاربران می‌آیند. خانم‌ها این صف را ندارند.
           </p>
+          <NumberField
+            label="پیگیری در روز (هر پروفایل)"
+            hint="اگر جواب آخرین پیامش را نداده باشند، چند گفتگو را در روز دوباره پیگیری کند (۰ = هیچ‌وقت)"
+            value={s.ai.followupsPerDay}
+            onChange={(v) => setIn('ai', { followupsPerDay: v })}
+          />
+          <div />
           <div className="sm:col-span-2">
             <Toggle
               checked={s.ai.nightSleep}

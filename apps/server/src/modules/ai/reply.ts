@@ -9,16 +9,42 @@
 import type { Logger } from 'pino';
 import { sql } from '../../lib/db.js';
 import { chat, hasLlmKey, LlmError } from '../../lib/llm.js';
-import { redis } from '../../lib/redis.js';
+import { enqueueAiTurn } from '../../lib/queue.js';
+import { dayKey, redis } from '../../lib/redis.js';
 import { containsContactInfo } from '../../lib/text.js';
 import { insertMessage } from '../chat/routes.js';
-import { noteProfileView } from '../chat/service.js';
+import { noteProfileView, openConversation } from '../chat/service.js';
 import { getSettings } from '../settings/settings.js';
-import { ASKS_FOR_CONTACT, clampInterest, nextReplyAt, nextState, scoreMessage, shouldIgnore, type ThreadState } from './behaviour.js';
+import {
+  ASKS_FOR_CONTACT,
+  clampInterest,
+  nextNudgeAt,
+  nextReplyAt,
+  nextState,
+  scoreMessage,
+  shouldIgnore,
+  type ThreadState,
+} from './behaviour.js';
 import { normalizeStyle, normalizeTraits, type Style } from './character.js';
-import { clearDue, logTurn, moveInterest, noteIgnored, noteReply, openThread, setDue, setState, type Claim } from './memory.js';
+import {
+  bookFollowup,
+  claimOpener,
+  clearDue,
+  dueFollowups,
+  liveBots,
+  openerTargets,
+  logTurn,
+  moveInterest,
+  noteIgnored,
+  noteReply,
+  openThread,
+  releaseFollowup,
+  setDue,
+  setState,
+  type Claim,
+} from './memory.js';
 import { appearOnline, readUpTo, sleep, touchSeen, typeFor, typingTime } from './presence.js';
-import { replyTokens, retryNote, systemPrompt } from './prompt.js';
+import { NUDGE_ASK, OPEN_ASK, replyTokens, retryNote, systemPrompt } from './prompt.js';
 import { asleepAt, nextWake, normalizeSchedule, type Schedule } from './schedule.js';
 import { type AiBotRow } from './service.js';
 import { ok, repair, splitMessages, unwrap, verify } from './validate.js';
@@ -135,8 +161,10 @@ const FAIL_LIMIT = 3;
  * conversation: whatever happens here either posts an answer or writes down when to try again.
  */
 export async function runTurn(claim: Claim, log?: Logger) {
-  if (claim.due_reason !== 'reply') return; // follow-ups and openers have their own paths
-  await replyTurn(claim.match_id, claim.bot_id, claim.peer_id, new Date(claim.due_at).getTime(), log);
+  const dueAt = new Date(claim.due_at).getTime();
+  if (claim.due_reason === 'open') return openTurn(claim.bot_id, claim.peer_id, dueAt, log);
+  if (claim.due_reason === 'followup') return followupTurn(claim.match_id, claim.bot_id, claim.peer_id, dueAt, log);
+  return replyTurn(claim.match_id, claim.bot_id, claim.peer_id, dueAt, log);
 }
 
 /**
@@ -201,93 +229,411 @@ export async function replyTurn(matchId: string, botId: string, toId: string, du
   // exactly as a real visit would.
   if (replies === 0) await noteProfileView(botId, toId).catch(() => undefined);
 
-  const model = bot.model || settings.ai.model;
   const style = styleOf(bot);
   const askedAt = Date.now();
-  let prompt = '';
+  const kind = 'reply';
   try {
-    prompt = systemPrompt({ me: { ...bot, traits: normalizeTraits(bot.traits) }, style, peer: peer ?? null, replies });
-    const messages = [{ role: 'system' as const, content: prompt }, ...turns];
-    const options = { model, temperature: settings.ai.temperature, maxTokens: replyTokens(style) };
-    const lastOwn = turns.filter((t) => t.role === 'assistant').at(-1)?.content ?? null;
-    const judge = (text: string) => verify(text, { style, name: bot.name, lastOwn });
+    const written = await compose({
+      bot,
+      style,
+      turns,
+      peer: peer ?? null,
+      replies,
+      mode: 'reply',
+      temperature: settings.ai.temperature,
+      model: bot.model || settings.ai.model,
+    });
+    if (written.dropped) return void (await drop(matchId, botId, kind, written, log));
 
-    const raw = await chat(messages, options);
-    let text = unwrap(raw);
-    let verdict = judge(text);
-    if (!ok(verdict)) {
-      // what a person does when what they typed is wrong: type it again. Once.
-      const second = await chat(
-        [...messages, { role: 'assistant' as const, content: raw }, { role: 'user' as const, content: retryNote([...verdict.hard, ...verdict.soft]) }],
-        options,
-      );
-      const alt = unwrap(second);
-      const better = judge(alt);
-      if (ok(better)) {
-        text = alt;
-        verdict = better;
-      } else {
-        // the second try was no better either: the smallest change that makes it postable
-        text = repair(alt || text, style);
-        verdict = judge(text);
-      }
-    }
-    if (verdict.hard.length || text.length < 2) {
-      // a phone number, or «I am a bot», that survived two tries and the repair: she says nothing,
-      // and the panel is told why. Trying again would only produce the same thing.
-      const why = verdict.hard[0] ?? 'جواب قابل استفاده‌ای نیامد';
-      await sql`UPDATE ai_bots SET last_error = ${why}, updated_at = now() WHERE user_id = ${botId}`;
-      await logTurn({ botId, matchId, kind: 'reply', model, prompt, reply: text, error: why, latencyMs: Date.now() - askedAt });
-      await clearDue(matchId, botId);
-      log?.warn({ botId, matchId, why }, 'ai reply dropped');
+    await post({
+      matchId,
+      botId,
+      toId,
+      parts: written.parts,
+      style,
+      dueAt,
+      quote: await quoted(matchId, botId, toId),
+      presence: settings.ai.presence,
+      since: askedAt,
+    });
+
+    const [thread] = await sql<{ interest: number; state: ThreadState }[]>`
+      SELECT interest, state FROM ai_threads WHERE match_id = ${matchId} AND bot_id = ${botId}`;
+    await noteReply(matchId, botId, waiting.id, nextState(thread?.interest ?? 50, 0, thread?.state ?? 'active'));
+    await spoke(botId, matchId, kind, written, settings.ai.presence);
+    await redis.del(`ai:fail:${matchId}:${botId}`);
+  } catch (e) {
+    await failed(matchId, botId, toId, kind, e, Date.now() - askedAt, log);
+    throw e;
+  }
+}
+
+/**
+ * She said the last thing, hours ago, and he never came back. People do write again — once, and
+ * casually. Twice, or «کجایی؟», is somebody with nothing else going on.
+ */
+export async function followupTurn(matchId: string, botId: string, toId: string, dueAt = Date.now(), log?: Logger) {
+  const bot = await liveBot(botId);
+  if (!bot) return;
+  const settings = await getSettings();
+  const [m] = await sql<{ status: string; last_sender_id: string | null }[]>`
+    SELECT m.status, m.last_sender_id FROM matches m
+    JOIN match_members mm ON mm.match_id = m.id AND mm.user_id = ${botId} AND mm.peer_id = ${toId}
+    WHERE m.id = ${matchId}`;
+  if (!m || m.status !== 'active') return void (await setState(matchId, botId, 'blocked'));
+  // he answered in the meantime, so there is nothing to come back to
+  if (m.last_sender_id !== botId) return void (await clearDue(matchId, botId));
+  const [blocked] = await sql`
+    SELECT 1 FROM blocks WHERE (blocker_id = ${toId} AND blocked_id = ${botId}) OR (blocker_id = ${botId} AND blocked_id = ${toId})`;
+  if (blocked) return void (await setState(matchId, botId, 'blocked'));
+
+  const schedule = await scheduleFor(bot);
+  if (asleepAt(schedule)) {
+    await setDue(matchId, botId, new Date(nextWake(schedule).getTime() + (10 + Math.random() * 60) * 60_000), 'followup');
+    return;
+  }
+  // the day's allowance for this profile, so a quiet evening does not turn into twenty messages
+  if (!(await spend(`aifu:${botId}`, settings.ai.followupsPerDay))) return void (await releaseFollowup(matchId, botId));
+
+  const turns = await history(matchId, botId, settings.ai.historyMessages);
+  if (!turns.length) return void (await clearDue(matchId, botId));
+  const [peer] = await sql<{ name: string | null; birthdate: string | null; gender: string | null; bio: string | null }[]>`
+    SELECT name, birthdate::text AS birthdate, gender, bio FROM users WHERE id = ${toId}`;
+
+  if (settings.ai.presence) {
+    await touchSeen(botId).catch(() => undefined);
+    await appearOnline(botId, 120).catch(() => undefined);
+  }
+
+  const style = styleOf(bot);
+  const askedAt = Date.now();
+  const kind = 'followup';
+  try {
+    const written = await compose({
+      bot,
+      style,
+      turns,
+      peer: peer ?? null,
+      replies: turns.filter((x) => x.role === 'assistant').length,
+      mode: 'followup',
+      ask: NUDGE_ASK,
+      temperature: settings.ai.temperature,
+      model: bot.model || settings.ai.model,
+    });
+    if (written.dropped) return void (await drop(matchId, botId, kind, written, log));
+
+    // one message, never two: coming back twice in a row is the needy version of this
+    await post({
+      matchId,
+      botId,
+      toId,
+      parts: written.parts.slice(0, 1),
+      style,
+      dueAt,
+      quote: null,
+      presence: settings.ai.presence,
+      since: askedAt,
+    });
+    await clearDue(matchId, botId);
+    await spoke(botId, matchId, kind, written, settings.ai.presence);
+  } catch (e) {
+    await failed(matchId, botId, toId, kind, e, Date.now() - askedAt, log);
+    throw e;
+  }
+}
+
+/**
+ * Every so often: the conversations she said the last word in, hours ago, and might come back to
+ * once. Interest is the filter — someone she was actually talking to, not someone who sent «سلام»
+ * and vanished — and the day's allowance is per profile, so one quiet evening cannot turn into a
+ * round of messages to everybody.
+ */
+export async function sweepFollowups(log?: Logger): Promise<number> {
+  const { ai } = await getSettings();
+  if (!ai.enabled || !hasLlmKey() || ai.followupsPerDay <= 0) return 0;
+  const candidates = await dueFollowups({ minInterest: 60, afterHours: 8, limit: 100 });
+  const mine = new Map<string, number>();
+  let booked = 0;
+  for (const c of candidates) {
+    const spent = Number((await redis.get(`aifu:${c.bot_id}:${dayKey()}`)) ?? 0);
+    if (spent + (mine.get(c.bot_id) ?? 0) >= ai.followupsPerDay) continue;
+    const schedule = await scheduleFor({ user_id: c.bot_id, schedule: c.schedule as Partial<Schedule> });
+    if (!(await bookFollowup(c.match_id, c.bot_id, nextNudgeAt(schedule)))) continue;
+    mine.set(c.bot_id, (mine.get(c.bot_id) ?? 0) + 1);
+    booked++;
+  }
+  if (booked) log?.info({ booked }, 'ai follow-ups booked');
+  return booked;
+}
+
+/**
+ * The first word to someone she has never spoken to: her card was in his deck and she wrote instead
+ * of waiting. The conversation is created here, by this message, so nobody is ever shown an empty
+ * chat waiting for her.
+ *
+ * Off unless an admin turns it on (`openersPerDay`), because it is the one thing in here that
+ * reaches someone who did not ask for it.
+ */
+export async function openTurn(botId: string, toId: string, dueAt = Date.now(), log?: Logger) {
+  const bot = await liveBot(botId);
+  if (!bot) return;
+  const settings = await getSettings();
+  if (settings.ai.openersPerDay <= 0) return;
+
+  const [him] = await sql<{ name: string | null; birthdate: string | null; gender: string | null; bio: string | null; status: string; is_ai: boolean }[]>`
+    SELECT name, birthdate::text AS birthdate, gender, bio, status, is_ai FROM users WHERE id = ${toId}`;
+  if (!him || him.status !== 'active' || him.is_ai) return;
+  const [blocked] = await sql`
+    SELECT 1 FROM blocks WHERE (blocker_id = ${toId} AND blocked_id = ${botId}) OR (blocker_id = ${botId} AND blocked_id = ${toId})`;
+  if (blocked) return;
+  // he wrote to her in the meantime, or someone else did: that is a conversation, not an opener
+  const [already] = await sql`SELECT 1 FROM match_members WHERE user_id = ${botId} AND peer_id = ${toId}`;
+  if (already) return;
+
+  const schedule = await scheduleFor(bot);
+  if (asleepAt(schedule)) {
+    const at = nextWake(schedule).getTime() + (10 + Math.random() * 60) * 60_000;
+    await enqueueAiTurn({ matchId: '', botId, toId, reason: 'open', dueAt: at }, at - Date.now());
+    return;
+  }
+  if (!(await spend(`aiop:${botId}`, settings.ai.openersPerDay))) return;
+
+  const style = styleOf(bot);
+  const askedAt = Date.now();
+  const kind = 'open';
+  try {
+    const written = await compose({
+      bot,
+      style,
+      turns: [],
+      peer: him,
+      replies: 0,
+      mode: 'open',
+      ask: OPEN_ASK,
+      temperature: settings.ai.temperature,
+      model: bot.model || settings.ai.model,
+    });
+    if (written.dropped) {
+      await logTurn({ botId, kind, prompt: written.prompt, error: written.dropped, latencyMs: written.latencyMs });
       return;
     }
 
-    const parts = splitMessages(text, style);
-    if (!parts.length) throw new LlmError('nothing usable in the reply', 502);
-    const quote = await quoted(matchId, botId, toId);
-    // reading a message and starting to type are not the same instant: a second or two of silence
-    // sits between them, minus however long the model already took
-    if (settings.ai.presence) await sleep(1_200 + Math.random() * 2_800 - (Date.now() - askedAt));
-    for (const [i, body] of parts.entries()) {
-      // a second message is a thought that came after the first, so it comes a moment later
-      if (i > 0) await sleep(1_000 + Math.floor(Math.random() * 2_000));
-      // and either way, he sees «در حال نوشتن…» first, for about as long as typing it would take
-      if (settings.ai.presence) await typeFor(matchId, botId, toId, typingTime(body));
-      await insertMessage(matchId, botId, toId, {
-        kind: 'text',
-        body,
-        media: null,
-        // only the first message quotes; a follow-up of your own is never a reply to him
-        replyTo: i === 0 ? quote : null,
-        // derived from the booking, so running the same turn twice writes over the same row
-        clientId: `ai-${matchId}-${dueAt}-${i}`,
-      });
+    // she looked at his profile, which is how anyone ends up writing to a stranger
+    if (settings.ai.presence) {
+      await touchSeen(botId).catch(() => undefined);
+      await appearOnline(botId, 120).catch(() => undefined);
     }
+    await noteProfileView(botId, toId).catch(() => undefined);
 
-    const [thread] = await sql<{ interest: number; ignored: number; state: ThreadState }[]>`
-      SELECT interest, ignored, state FROM ai_threads WHERE match_id = ${matchId} AND bot_id = ${botId}`;
-    await noteReply(matchId, botId, waiting.id, nextState(thread?.interest ?? 50, 0, thread?.state ?? 'active'));
-    await sql`
-      UPDATE ai_bots SET replies = replies + 1, last_reply_at = now(), last_error = NULL, updated_at = now()
-      WHERE user_id = ${botId}`;
-    await logTurn({ botId, matchId, kind: 'reply', model, prompt, reply: parts.join(' / '), latencyMs: Date.now() - askedAt });
-    await redis.del(`ai:fail:${matchId}:${botId}`);
-    // she stays on her phone a little longer, then goes grey on her own (the key is never deleted)
-    if (settings.ai.presence) await appearOnline(botId, 60 + Math.random() * 180).catch(() => undefined);
+    const matchId = await openConversation(botId, toId, 'message', { kind: 'message', by: botId });
+    if (!matchId) return; // a conversation appeared between the check and here
+    await openThread(matchId, botId, toId, { openedByBot: true });
+    await post({
+      matchId,
+      botId,
+      toId,
+      parts: written.parts.slice(0, 1),
+      style,
+      dueAt,
+      quote: null,
+      presence: settings.ai.presence,
+      since: askedAt,
+    });
+    await clearDue(matchId, botId);
+    await spoke(botId, matchId, kind, written, settings.ai.presence);
   } catch (e) {
-    const msg = e instanceof Error ? e.message.slice(0, 300) : 'reply failed';
+    const msg = e instanceof Error ? e.message.slice(0, 300) : 'opener failed';
     await sql`UPDATE ai_bots SET last_error = ${msg}, updated_at = now() WHERE user_id = ${botId}`;
-    await logTurn({ botId, matchId, kind: 'reply', model, prompt, error: msg, latencyMs: Date.now() - askedAt });
-    // Try again in a few minutes — but not for ever: a model that is down should not have every
-    // conversation knocking on it every ten minutes all day.
-    const key = `ai:fail:${matchId}:${botId}`;
-    const counted = await redis.multi().incr(key).expire(key, 3 * 3600).exec();
-    const fails = Number(counted?.[0]?.[1] ?? 0);
-    if (fails <= FAIL_LIMIT) await setDue(matchId, botId, new Date(Date.now() + 10 * 60_000), 'reply');
-    log?.warn({ botId, matchId, err: msg }, 'ai reply failed');
-    throw e;
+    await logTurn({ botId, kind, error: msg, latencyMs: Date.now() - askedAt });
+    log?.warn({ botId, toId, err: msg }, 'ai opener failed');
+    // his one opener is spent either way: nobody gets written to twice because the model was down
   }
+}
+
+/**
+ * Every so often: a few people each profile might write to first. Each of them gets at most one of
+ * these a fortnight from any profile, and never a second from the same one — `ai_openers` is what
+ * remembers that, and the claim is what spends it.
+ */
+export async function sweepOpeners(log?: Logger): Promise<number> {
+  const { ai } = await getSettings();
+  if (!ai.enabled || !hasLlmKey() || ai.openersPerDay <= 0) return 0;
+  const OPENER_DAYS = 14;
+  let booked = 0;
+  for (const bot of await liveBots()) {
+    const spent = Number((await redis.get(`aiop:${bot.user_id}:${dayKey()}`)) ?? 0);
+    const room = ai.openersPerDay - spent;
+    if (room <= 0) continue;
+    const schedule = await scheduleFor({ user_id: bot.user_id, schedule: bot.schedule as Partial<Schedule> });
+    const targets = await openerTargets({
+      botId: bot.user_id,
+      gender: bot.gender,
+      wants: bot.interested_in,
+      limit: room,
+      days: OPENER_DAYS,
+    });
+    for (const target of targets) {
+      if (!(await claimOpener(target.id, bot.user_id, OPENER_DAYS))) continue;
+      const at = nextNudgeAt(schedule).getTime();
+      await enqueueAiTurn({ matchId: '', botId: bot.user_id, toId: target.id, reason: 'open', dueAt: at }, at - Date.now());
+      booked++;
+    }
+  }
+  if (booked) log?.info({ booked }, 'ai openers booked');
+  return booked;
+}
+
+// ---- the pieces every turn shares -------------------------------------------------------------
+
+type Turn = { role: 'assistant' | 'user'; content: string };
+
+interface Composed {
+  parts: string[];
+  prompt: string;
+  latencyMs: number;
+  /** Set when nothing postable came out of two attempts; the reason is for the panel. */
+  dropped?: string;
+}
+
+/**
+ * Ask the model, look at what came back, and ask once more with a note if something was wrong. Only
+ * a second bad answer is edited, and then as little as possible (validate.ts). Throws if the model
+ * itself fails, so the caller can book another attempt.
+ */
+async function compose(opts: {
+  bot: AiBotRow;
+  style: Style;
+  turns: Turn[];
+  peer: Parameters<typeof systemPrompt>[0]['peer'];
+  replies: number;
+  mode: 'reply' | 'followup' | 'open';
+  ask?: string;
+  temperature: number;
+  model: string;
+}): Promise<Composed> {
+  const started = Date.now();
+  const prompt = systemPrompt({
+    me: { ...opts.bot, traits: normalizeTraits(opts.bot.traits) },
+    style: opts.style,
+    peer: opts.peer,
+    replies: opts.replies,
+    mode: opts.mode,
+  });
+  const messages = [
+    { role: 'system' as const, content: prompt },
+    ...opts.turns,
+    ...(opts.ask ? [{ role: 'user' as const, content: opts.ask }] : []),
+  ];
+  const options = { model: opts.model, temperature: opts.temperature, maxTokens: replyTokens(opts.style) };
+  const lastOwn = opts.turns.filter((x) => x.role === 'assistant').at(-1)?.content ?? null;
+  const judge = (text: string) => verify(text, { style: opts.style, name: opts.bot.name, lastOwn });
+
+  const raw = await chat(messages, options);
+  let text = unwrap(raw);
+  let verdict = judge(text);
+  if (!ok(verdict)) {
+    // what a person does when what they typed is wrong: type it again. Once.
+    const second = await chat(
+      [...messages, { role: 'assistant' as const, content: raw }, { role: 'user' as const, content: retryNote([...verdict.hard, ...verdict.soft]) }],
+      options,
+    );
+    const alt = unwrap(second);
+    const better = judge(alt);
+    if (ok(better)) {
+      text = alt;
+      verdict = better;
+    } else {
+      // the second try was no better either: the smallest change that makes it postable
+      text = repair(alt || text, opts.style);
+      verdict = judge(text);
+    }
+  }
+  const latencyMs = Date.now() - started;
+  // a phone number, or «I am a bot», that survived two tries and the repair: she says nothing.
+  if (verdict.hard.length || text.length < 2) {
+    return { parts: [], prompt, latencyMs, dropped: verdict.hard[0] ?? 'جواب قابل استفاده‌ای نیامد' };
+  }
+  const parts = splitMessages(text, opts.style);
+  if (!parts.length) throw new LlmError('nothing usable in the reply', 502);
+  return { parts, prompt, latencyMs };
+}
+
+/** Posts what she wrote, each message behind «در حال نوشتن…» for about as long as typing it takes. */
+async function post(opts: {
+  matchId: string;
+  botId: string;
+  toId: string;
+  parts: string[];
+  style: Style;
+  dueAt: number;
+  quote: string | null;
+  presence: boolean;
+  since: number;
+}) {
+  // reading a message and starting to type are not the same instant: a second or two of silence
+  // sits between them, minus however long the model already took
+  if (opts.presence) await sleep(1_200 + Math.random() * 2_800 - (Date.now() - opts.since));
+  for (const [i, body] of opts.parts.entries()) {
+    // a second message is a thought that came after the first, so it comes a moment later
+    if (i > 0) await sleep(1_000 + Math.floor(Math.random() * 2_000));
+    if (opts.presence) await typeFor(opts.matchId, opts.botId, opts.toId, typingTime(body));
+    await insertMessage(opts.matchId, opts.botId, opts.toId, {
+      kind: 'text',
+      body,
+      media: null,
+      // only the first message quotes; a second message of her own is never a reply to him
+      replyTo: i === 0 ? opts.quote : null,
+      // derived from the booking, so running the same turn twice writes over the same row
+      clientId: `ai-${opts.matchId}-${opts.dueAt}-${i}`,
+    });
+  }
+}
+
+/** She said something: her counters, the log, and a little longer on her phone. */
+async function spoke(botId: string, matchId: string, kind: string, written: Composed, presence: boolean) {
+  await sql`
+    UPDATE ai_bots SET replies = replies + 1, last_reply_at = now(), last_error = NULL, updated_at = now()
+    WHERE user_id = ${botId}`;
+  await logTurn({ botId, matchId, kind, prompt: written.prompt, reply: written.parts.join(' / '), latencyMs: written.latencyMs });
+  // she stays on her phone a little longer, then goes grey on her own (the key is never deleted)
+  if (presence) await appearOnline(botId, 60 + Math.random() * 180).catch(() => undefined);
+}
+
+/** Two attempts and a repair produced nothing she could send. The panel is told why. */
+async function drop(matchId: string, botId: string, kind: string, written: Composed, log?: Logger) {
+  await sql`UPDATE ai_bots SET last_error = ${written.dropped!}, updated_at = now() WHERE user_id = ${botId}`;
+  await logTurn({ botId, matchId, kind, prompt: written.prompt, error: written.dropped, latencyMs: written.latencyMs });
+  await clearDue(matchId, botId);
+  log?.warn({ botId, matchId, why: written.dropped }, 'ai turn dropped');
+}
+
+/**
+ * The model failed. Try again in a few minutes — but not for ever: a model that is down should not
+ * have every conversation knocking on it every ten minutes all day.
+ */
+async function failed(matchId: string, botId: string, toId: string, kind: string, e: unknown, latencyMs: number, log?: Logger) {
+  const msg = e instanceof Error ? e.message.slice(0, 300) : 'turn failed';
+  await sql`UPDATE ai_bots SET last_error = ${msg}, updated_at = now() WHERE user_id = ${botId}`;
+  await logTurn({ botId, matchId, kind, error: msg, latencyMs });
+  const key = `ai:fail:${matchId}:${botId}`;
+  const counted = await redis.multi().incr(key).expire(key, 3 * 3600).exec();
+  if (Number(counted?.[0]?.[1] ?? 0) <= FAIL_LIMIT) {
+    await setDue(matchId, botId, new Date(Date.now() + 10 * 60_000), kind === 'followup' ? 'followup' : 'reply');
+  }
+  log?.warn({ botId, matchId, toId, err: msg }, 'ai turn failed');
+}
+
+/**
+ * One of today's allowance, Tehran time. Returns false when it is spent — and does not spend one in
+ * that case, so tomorrow starts whole.
+ */
+async function spend(prefix: string, perDay: number): Promise<boolean> {
+  if (perDay <= 0) return false;
+  const key = `${prefix}:${dayKey()}`;
+  const used = Number((await redis.get(key)) ?? 0);
+  if (used >= perDay) return false;
+  await redis.multi().incr(key).expire(key, 2 * 86400).exec();
+  return true;
 }
 
 /**

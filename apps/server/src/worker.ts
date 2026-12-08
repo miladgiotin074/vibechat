@@ -31,7 +31,7 @@ import {
   type WallJob,
 } from './lib/queue.js';
 import { claimDue } from './modules/ai/memory.js';
-import { runTurn } from './modules/ai/reply.js';
+import { runTurn, sweepFollowups, sweepOpeners } from './modules/ai/reply.js';
 import { matchCare } from './modules/chat/jobs.js';
 import { trustSweep } from './modules/safety/service.js';
 import { expirePosts } from './modules/wall/service.js';
@@ -61,6 +61,9 @@ async function handle(job: Job<JobData | Scheduled>) {
       return announce(data.announcementId, log);
     case 'ai-tick':
       return handOutAiTurns();
+    case 'ai-sweep':
+      await sweepFollowups(log);
+      return void (await sweepOpeners(log));
     case 'daily-stats':
       return dailyStats();
     case 'cleanup':
@@ -107,6 +110,7 @@ await queue.upsertJobScheduler('match-care', { every: 15 * 60_000 }, { name: 'ma
 await queue.upsertJobScheduler('trust-sweep', { every: 60 * 60_000 }, { name: 'trust-sweep', data: { name: 'trust-sweep' } });
 await queue.upsertJobScheduler('tg-invite-recover', { every: 60_000 }, { name: 'tg-invite-recover', data: { name: 'tg-invite-recover' } });
 await queue.upsertJobScheduler('ai-tick', { every: 60_000 }, { name: 'ai-tick', data: { name: 'ai-tick' } });
+await queue.upsertJobScheduler('ai-sweep', { every: 20 * 60_000 }, { name: 'ai-sweep', data: { name: 'ai-sweep' } });
 // 18:00 Tehran time: the evening is when people open dating apps
 await queue.upsertJobScheduler('comeback', { pattern: '0 18 * * *', tz: 'Asia/Tehran' }, { name: 'comeback', data: { name: 'comeback' } });
 

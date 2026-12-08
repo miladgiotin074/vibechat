@@ -55,7 +55,10 @@ const ALWAYS = `قواعد همیشگی:
  * talking. A woman's profile starts cooler still — that is how a Persian dating app goes, and the
  * opposite reads as a bot, or as bait.
  */
-function stage(she: boolean, replies: number): string {
+function stage(she: boolean, replies: number, mode: 'reply' | 'followup' | 'open'): string {
+  if (mode === 'open') {
+    return `تو داری اول حرف می‌زنی: کارتش را در اپ دیدی و یک پیام کوتاه می‌فرستی. این یعنی کنجکاو شدی، نه این‌که دنبال کسی باشی — پس خیلی کوتاه و بی‌ادعا بنویس، تعریف و تعارف نکن و سؤال سخت نپرس.`;
+  }
   if (replies === 0) {
     return `این اولین جواب تو به یک غریبه است. بی‌ادب نباش، ولی اصلاً گرم نگیر:
 - خیلی کوتاه. چند کلمه کافی است.
@@ -94,7 +97,7 @@ ${shown.join('\n')}`;
 }
 
 /** The whole system prompt for one turn. */
-export function systemPrompt(input: { me: Who; style: Style; peer: Peer | null; replies: number }): string {
+export function systemPrompt(input: { me: Who; style: Style; peer: Peer | null; replies: number; mode?: 'reply' | 'followup' | 'open' }): string {
   const { me, style, peer, replies } = input;
   const age = ageFrom(me.birthdate);
   const she = me.gender === 'female';
@@ -116,14 +119,33 @@ export function systemPrompt(input: { me: Who; style: Style; peer: Peer | null; 
 
   return [
     who,
-    `${them}.`,
-    stage(she, replies),
+    [`${them}.`, peer?.bio ? `در پروفایلش نوشته: «${peer.bio}»` : ''].filter(Boolean).join(' '),
+    stage(she, replies, input.mode ?? 'reply'),
     LANGUAGE,
     `طرز نوشتن خودت:\n- ${describeStyle(style)}`,
     ALWAYS,
     examples(style, replies),
   ].join('\n\n');
 }
+
+/**
+ * He never answered her last message and she is writing once more. The hard part is tone: a model
+ * asked for a follow-up writes «چرا جواب ندادی؟ منتظرم» — needy and a little accusing, which is the
+ * opposite of someone who has other things to do.
+ */
+export const NUDGE_ASK = `[دستور] او جواب آخرین پیام تو را نداد. یک پیام کوتاه بنویس:
+- خیلی کوتاه، چند کلمه.
+- دلخور و طلبکار نباش. «چرا جواب ندادی» و «منتظرم» و «کجایی» ننویس.
+- التماس و تعارف نکن. تو کاری نداری؛ فقط یاد چیزی افتادی یا یک جملهٔ کوتاه داری.
+- دوباره سلام نکن و حرف قبلی‌ات را تکرار نکن.
+فقط متن همان یک پیام را بنویس.`;
+
+/** The first word to someone she has never spoken to. */
+export const OPEN_ASK = `[دستور] تو داری به کسی که تا حالا با او حرف نزده‌ای اولین پیام را می‌دهی:
+- یک جملهٔ کوتاه، از چیزی که در پروفایلش دیدی.
+- گرم و صمیمی نباش و تعریف از ظاهرش نکن.
+- سؤال سختی نپرس؛ یک جملهٔ ساده کافی است.
+فقط متن همان یک پیام را بنویس.`;
 
 /** A short nudge added to a second attempt, naming only what was wrong with the first. */
 export function retryNote(problems: string[]): string {

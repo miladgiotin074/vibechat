@@ -92,6 +92,18 @@ export function nextReplyAt(schedule: Schedule, opts: Timing): ReplyTiming {
 }
 
 /**
+ * When she comes back to a conversation he never answered. Some time in the next few hours, and if
+ * that falls in her night, the next morning instead — never the instant the threshold is crossed,
+ * which would be the one thing nobody does.
+ */
+export function nextNudgeAt(schedule: Schedule, opts: { at?: Date; rand?: () => number } = {}): Date {
+  const rand = opts.rand ?? Math.random;
+  const now = opts.at ?? new Date();
+  const at = new Date(now.getTime() + between(rand, 20, 200));
+  return asleepAt(schedule, at) ? afterWaking(nextWake(schedule, at), rand) : at;
+}
+
+/**
  * Whether this one simply goes unanswered. People do not answer everything, and a profile that
  * answers every «کجایی» for ever is a machine. Never the first message of a conversation — that
  * would just look broken — and never twice in a row, which would look like she had left.

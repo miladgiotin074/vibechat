@@ -92,7 +92,28 @@ mock.module('../src/lib/queue.js', {
     QUEUE_NAME: 'jobs',
     BOT_QUEUE_NAME: 'bot',
     WALL_QUEUE_NAME: 'wall',
+    AI_QUEUE_NAME: 'ai',
+    INVITE_QUEUE_NAME: 'tg-invite',
+    // MTProto needs real stored sessions, which a local stack does not have
+    enqueueGroupInvite: async () => void console.warn('[tg] group invites do not run in the local stack'),
+    enqueueGroupInvites: async () => void console.warn('[tg] group invites do not run in the local stack'),
+    enqueueMutualBroadcast: async () => void console.warn('[tg] broadcasts do not run in the local stack'),
     closeQueue: async () => {},
+    // an AI turn the ticker (or an opener sweep) handed out: run it here when it comes due
+    enqueueAiTurn: async (job: { matchId: string; botId: string; toId: string; reason: string; dueAt: number }, delayMs = 0) => {
+      const ai = await import('../src/modules/ai/reply.js');
+      const claim = {
+        match_id: job.matchId,
+        bot_id: job.botId,
+        peer_id: job.toId,
+        due_reason: job.reason as 'reply' | 'followup' | 'open',
+        due_at: new Date(job.dueAt),
+      };
+      setTimeout(
+        () => void ai.runTurn(claim).catch((e: Error) => console.warn('[ai] turn failed:', e.message)),
+        Math.min(Math.max(0, delayMs), 2_147_000_000),
+      ).unref();
+    },
     enqueueWall: async (job: { name: 'wall-publish' | 'wall-sync'; postId: string }, delayMs = 0) => {
       const key = job.name + job.postId;
       if (pendingWall.has(key)) return; // coalesce like the real queue
@@ -188,6 +209,12 @@ setInterval(() => {
     }
   })().catch(() => {});
 }, 20_000);
+setInterval(() => {
+  void (async () => {
+    await aiReply.sweepFollowups();
+    await aiReply.sweepOpeners();
+  })().catch(() => {});
+}, 5 * 60_000);
 setInterval(() => void chatJobs.matchCare().catch(() => {}), 5 * 60_000);
 setInterval(() => void safety.trustSweep().catch(() => {}), 10 * 60_000);
 

@@ -74,6 +74,18 @@ export const SettingsSchema = z.object({
     leadNewcomerHours: z.number().int().min(0).max(24 * 30),
     /** How many AI profiles at most are put in front of a newcomer. */
     leadCount: z.number().int().min(0).max(20),
+    /**
+     * She wrote last and got no answer: how many conversations a day one profile may come back to
+     * (0 = never). Once per conversation, only while she is still interested, and only when she is
+     * awake.
+     */
+    followupsPerDay: z.number().int().min(0).max(20),
+    /**
+     * How many people a day one profile may write to out of the blue (0 = never, and that is the
+     * default: it is the one thing here that reaches someone who did not ask for it). Each person
+     * hears from at most one profile a fortnight, and never from the same one twice.
+     */
+    openersPerDay: z.number().int().min(0).max(20),
     /** Off: profiles answer round the clock. On: a message sent at night is answered in the morning. */
     nightSleep: z.boolean(),
     /**
@@ -145,6 +157,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
     model: 'glm-5.2',
     leadNewcomerHours: 48,
     leadCount: 3,
+    followupsPerDay: 2,
+    openersPerDay: 0,
     nightSleep: true,
     sleepAt: 1470,
     wakeAt: 510,

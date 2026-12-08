@@ -195,6 +195,12 @@ describe('the test harness itself', () => {
       [],
       `add these to the mock.module('../../src/lib/queue.js') call at the top of this file, or every test is cancelled at import: ${missing.join(', ')}`,
     );
+
+    // the local development stack mocks the same module, and breaks the same way
+    const local = await readFile(new URL('../../scripts/local.ts', import.meta.url), 'utf8');
+    const stub = local.slice(local.indexOf("mock.module('../src/lib/queue.js'"));
+    const absent = real.filter((name) => !new RegExp(`\\b${name}:`).test(stub));
+    assert.deepEqual(absent, [], `add these to the queue mock in scripts/local.ts, or npm run dev:local cannot start: ${absent.join(', ')}`);
   });
 });
 
@@ -1724,6 +1730,106 @@ describe('profiles the app runs itself', () => {
     } finally {
       await saveSettings({ bannedWords: words }, null);
     }
+  });
+
+  test('she comes back once to someone who never answered, and only once', async () => {
+    const adminId = await admin();
+    const { createBot } = await import('../../src/modules/ai/service.js');
+    const { followupTurn, replyTurn, sweepFollowups } = await import('../../src/modules/ai/reply.js');
+    const botId = await createBot({ name: 'بهار', gender: 'female', age: 27, style: TERSE }, adminId);
+    const him = await login();
+    await onboard(him.token, 'male', 30);
+    const matchId = (await call('POST', '/v1/discover/chat', him.token, { targetId: botId, text: 'سلام بهار خوبی؟' })).body.matchId as string;
+    await new Promise((r) => setTimeout(r, 80));
+
+    // she answered, and he never came back
+    const first = fakeLlm('سلام ممنون');
+    try {
+      await replyTurn(matchId, botId, him.me.id);
+    } finally {
+      first.restore();
+    }
+    await sql`UPDATE ai_threads SET interest = 70 WHERE match_id = ${matchId} AND bot_id = ${botId}`;
+    assert.equal(await sweepFollowups(), 0, 'nobody writes again after one minute');
+
+    // nine hours of silence later
+    await sql`UPDATE matches SET last_message_at = now() - interval '9 hours' WHERE id = ${matchId}`;
+    assert.equal(await sweepFollowups(), 1, 'now she might');
+    const [booked] = await sql<{ reason: string; times: number; wait: number }[]>`
+      SELECT due_reason AS reason, followed_up AS times, extract(epoch FROM next_due_at - now())::int AS wait
+      FROM ai_threads WHERE match_id = ${matchId} AND bot_id = ${botId}`;
+    assert.deepEqual([booked!.reason, booked!.times], ['followup', 1]);
+    assert.ok(booked!.wait > 60, 'and not this very second');
+
+    const nudge = fakeLlm('راستی اون آهنگ رو گوش دادی');
+    try {
+      await followupTurn(matchId, botId, him.me.id);
+    } finally {
+      nudge.restore();
+    }
+    const ask = nudge.seen[0]!.body.messages.at(-1).content as string;
+    assert.match(ask, /دلخور و طلبکار نباش/, 'the one thing a model gets wrong here');
+    const items = (await call('GET', `/v1/conversations/${matchId}/messages`, him.token)).body.items as { senderId: string; body: string; kind: string }[];
+    assert.match(items[0]!.body, /آهنگ/, 'she wrote again');
+    assert.equal(items[0]!.senderId, botId);
+
+    // and that is her one go: she does not keep knocking
+    await sql`UPDATE matches SET last_message_at = now() - interval '30 hours' WHERE id = ${matchId}`;
+    assert.equal(await sweepFollowups(), 0, 'once is all she does');
+
+    // nor does a conversation she has lost interest in get one at all
+    const [other] = await sql<{ id: string }[]>`SELECT ${matchId}::uuid AS id`;
+    await sql`UPDATE ai_threads SET followed_up = 0, interest = 40 WHERE match_id = ${other!.id} AND bot_id = ${botId}`;
+    assert.equal(await sweepFollowups(), 0, 'and not one she had stopped caring about');
+  });
+
+  test('she writes first only if an admin turns it on, once per person and never twice', async () => {
+    const adminId = await admin();
+    const { createBot } = await import('../../src/modules/ai/service.js');
+    const { openTurn, sweepOpeners } = await import('../../src/modules/ai/reply.js');
+    const him = await login();
+    await onboard(him.token, 'male', 28);
+
+    // off unless an admin says otherwise: it is the one thing here that reaches someone who did
+    // not ask for it
+    assert.equal(await sweepOpeners(), 0, 'nobody is written to by default');
+
+    await withAi({ openersPerDay: 1, nightSleep: false, presence: false }, async () => {
+      assert.ok((await sweepOpeners()) >= 1, 'switched on, she picks someone');
+      const mine = await sql<{ bot_id: string }[]>`SELECT bot_id FROM ai_openers WHERE user_id = ${him.me.id}`;
+      assert.equal(mine.length, 1, 'he hears from exactly one of them');
+      await sweepOpeners();
+      const after = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM ai_openers WHERE user_id = ${him.me.id}`;
+      assert.equal(after[0]!.n, 1, 'and not from a second one a minute later');
+
+      // the turn itself: it is the message that creates the conversation, so nobody is ever shown
+      // an empty chat waiting for her
+      const botId = await createBot({ name: 'ملیکا', gender: 'female', age: 25, style: TERSE }, adminId);
+      const other = await login();
+      await onboard(other.token, 'male', 31);
+      const open = fakeLlm('سلام منم تازه اینجا اومدم');
+      try {
+        await openTurn(botId, other.me.id);
+      } finally {
+        open.restore();
+      }
+      assert.match(open.seen[0]!.body.messages.at(-1).content, /اولین پیام/, 'the model is told this is a first message');
+      const convos = await call('GET', '/v1/conversations', other.token);
+      const hers = (convos.body.items as { peer: { id: string }; lastMessage: { preview: string } | null }[]).find((c) => c.peer.id === botId);
+      assert.ok(hers, 'he has a conversation with her now');
+      assert.match(hers!.lastMessage?.preview ?? '', /تازه اینجا اومدم/, 'which starts with what she wrote');
+
+      // her day's allowance is spent, so the second person hears nothing
+      const third = await login();
+      await onboard(third.token, 'male', 29);
+      const again = fakeLlm('سلام');
+      try {
+        await openTurn(botId, third.me.id);
+      } finally {
+        again.restore();
+      }
+      assert.equal(again.seen.length, 0, 'one a day is one a day');
+    });
   });
 
   test('a name prefix, quotes and a stage direction are stripped off the answer', async () => {

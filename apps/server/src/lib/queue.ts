@@ -24,6 +24,7 @@ export type WallJob = { name: 'wall-publish'; postId: string } | { name: 'wall-s
 
 /** One claimed turn: she owes this conversation a reply, a follow-up, or the first word. */
 export interface AiJob {
+  /** Empty for an opener: there is no conversation yet, and the turn is what creates it. */
   matchId: string;
   botId: string;
   toId: string;
@@ -38,6 +39,8 @@ export type JobData =
   | { name: 'announce'; announcementId: string }
   /** Every 60 seconds: hand out the AI turns that have come due. */
   | { name: 'ai-tick' }
+  /** Every 20 minutes: look for conversations a profile might come back to, or someone to write to. */
+  | { name: 'ai-sweep' }
   /** MTProto: invite mutual contacts into a group for one stored session (one run row). */
   | { name: 'tg-group-invite'; runId: string }
   /** Pick up invite runs whose worker died mid-batch. */
@@ -99,8 +102,11 @@ function getAiQueue(): Queue {
 }
 
 /** One entry per claimed turn; the id is the turn, so the same claim cannot be queued twice. */
-export async function enqueueAiTurn(job: AiJob) {
-  await getAiQueue().add('turn', job, { jobId: `ai-${job.matchId}-${job.botId}-${job.dueAt}` });
+export async function enqueueAiTurn(job: AiJob, delayMs = 0) {
+  await getAiQueue().add('turn', job, {
+    jobId: `ai-${job.matchId || 'open'}-${job.botId}-${job.toId}-${job.dueAt}`,
+    ...(delayMs > 0 ? { delay: Math.min(delayMs, 12 * 3_600_000) } : {}),
+  });
 }
 
 function getBotQueue(): Queue {
