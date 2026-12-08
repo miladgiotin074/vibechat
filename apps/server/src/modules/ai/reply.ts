@@ -11,6 +11,7 @@ import { sql } from '../../lib/db.js';
 import { chat, hasLlmKey, LlmError } from '../../lib/llm.js';
 import { enqueueAiTurn } from '../../lib/queue.js';
 import { dayKey, redis } from '../../lib/redis.js';
+import { notFound } from '../../lib/errors.js';
 import { containsContactInfo } from '../../lib/text.js';
 import { insertMessage } from '../chat/routes.js';
 import { noteProfileView, openConversation } from '../chat/service.js';
@@ -26,13 +27,16 @@ import {
   type ThreadState,
 } from './behaviour.js';
 import { normalizeStyle, normalizeTraits, type Style } from './character.js';
+import { countCall, withinBudget } from './budget.js';
 import {
   bookFollowup,
   claimOpener,
   clearDue,
   dueFollowups,
+  getThread,
   liveBots,
   openerTargets,
+  saveSummary,
   logTurn,
   moveInterest,
   noteIgnored,
@@ -44,7 +48,7 @@ import {
   type Claim,
 } from './memory.js';
 import { appearOnline, readUpTo, sleep, touchSeen, typeFor, typingTime } from './presence.js';
-import { NUDGE_ASK, OPEN_ASK, replyTokens, retryNote, systemPrompt } from './prompt.js';
+import { NUDGE_ASK, OPEN_ASK, replyTokens, retryNote, SUMMARY_ASK, systemPrompt } from './prompt.js';
 import { asleepAt, nextWake, normalizeSchedule, type Schedule } from './schedule.js';
 import { type AiBotRow } from './service.js';
 import { ok, repair, splitMessages, unwrap, verify } from './validate.js';
@@ -229,6 +233,14 @@ export async function replyTurn(matchId: string, botId: string, toId: string, du
   // exactly as a real visit would.
   if (replies === 0) await noteProfileView(botId, toId).catch(() => undefined);
 
+  // The ceiling on what all this costs has been reached: she is quiet for a quarter of an hour
+  // rather than failing, and the panel shows why.
+  if (!(await withinBudget())) {
+    await setDue(matchId, botId, new Date(Date.now() + 15 * 60_000), 'reply');
+    return;
+  }
+
+  const thread = await getThread(matchId, botId);
   const style = styleOf(bot);
   const askedAt = Date.now();
   const kind = 'reply';
@@ -240,6 +252,7 @@ export async function replyTurn(matchId: string, botId: string, toId: string, du
       peer: peer ?? null,
       replies,
       mode: 'reply',
+      memory: thread,
       temperature: settings.ai.temperature,
       model: bot.model || settings.ai.model,
     });
@@ -257,11 +270,11 @@ export async function replyTurn(matchId: string, botId: string, toId: string, du
       since: askedAt,
     });
 
-    const [thread] = await sql<{ interest: number; state: ThreadState }[]>`
-      SELECT interest, state FROM ai_threads WHERE match_id = ${matchId} AND bot_id = ${botId}`;
     await noteReply(matchId, botId, waiting.id, nextState(thread?.interest ?? 50, 0, thread?.state ?? 'active'));
     await spoke(botId, matchId, kind, written, settings.ai.presence);
     await redis.del(`ai:fail:${matchId}:${botId}`);
+    // every dozen answers she writes the conversation down, so she still knows it next week
+    await summarise(bot, matchId, toId, (thread?.replies ?? 0) + 1, settings.ai.summaryEvery, log).catch(() => undefined);
   } catch (e) {
     await failed(matchId, botId, toId, kind, e, Date.now() - askedAt, log);
     throw e;
@@ -292,6 +305,10 @@ export async function followupTurn(matchId: string, botId: string, toId: string,
     await setDue(matchId, botId, new Date(nextWake(schedule).getTime() + (10 + Math.random() * 60) * 60_000), 'followup');
     return;
   }
+  if (!(await withinBudget())) {
+    await setDue(matchId, botId, new Date(Date.now() + 30 * 60_000), 'followup');
+    return;
+  }
   // the day's allowance for this profile, so a quiet evening does not turn into twenty messages
   if (!(await spend(`aifu:${botId}`, settings.ai.followupsPerDay))) return void (await releaseFollowup(matchId, botId));
 
@@ -316,6 +333,7 @@ export async function followupTurn(matchId: string, botId: string, toId: string,
       peer: peer ?? null,
       replies: turns.filter((x) => x.role === 'assistant').length,
       mode: 'followup',
+      memory: await getThread(matchId, botId),
       ask: NUDGE_ASK,
       temperature: settings.ai.temperature,
       model: bot.model || settings.ai.model,
@@ -396,6 +414,7 @@ export async function openTurn(botId: string, toId: string, dueAt = Date.now(), 
     await enqueueAiTurn({ matchId: '', botId, toId, reason: 'open', dueAt: at }, at - Date.now());
     return;
   }
+  if (!(await withinBudget())) return;
   if (!(await spend(`aiop:${botId}`, settings.ai.openersPerDay))) return;
 
   const style = styleOf(bot);
@@ -508,12 +527,18 @@ async function compose(opts: {
   replies: number;
   mode: 'reply' | 'followup' | 'open';
   ask?: string;
+  memory?: { summary: string; facts: Record<string, unknown> } | null;
   temperature: number;
   model: string;
 }): Promise<Composed> {
   const started = Date.now();
   const prompt = systemPrompt({
-    me: { ...opts.bot, traits: normalizeTraits(opts.bot.traits) },
+    me: {
+      ...opts.bot,
+      traits: normalizeTraits(opts.bot.traits),
+      summary: opts.memory?.summary ?? '',
+      facts: opts.memory?.facts ?? {},
+    },
     style: opts.style,
     peer: opts.peer,
     replies: opts.replies,
@@ -528,12 +553,12 @@ async function compose(opts: {
   const lastOwn = opts.turns.filter((x) => x.role === 'assistant').at(-1)?.content ?? null;
   const judge = (text: string) => verify(text, { style: opts.style, name: opts.bot.name, lastOwn });
 
-  const raw = await chat(messages, options);
+  const raw = await askModel(messages, options);
   let text = unwrap(raw);
   let verdict = judge(text);
   if (!ok(verdict)) {
     // what a person does when what they typed is wrong: type it again. Once.
-    const second = await chat(
+    const second = await askModel(
       [...messages, { role: 'assistant' as const, content: raw }, { role: 'user' as const, content: retryNote([...verdict.hard, ...verdict.soft]) }],
       options,
     );
@@ -556,6 +581,79 @@ async function compose(opts: {
   const parts = splitMessages(text, opts.style);
   if (!parts.length) throw new LlmError('nothing usable in the reply', 502);
   return { parts, prompt, latencyMs };
+}
+
+/** One call to the model, counted against the hourly and daily ceilings. */
+async function askModel(...args: Parameters<typeof chat>): Promise<string> {
+  await countCall();
+  return chat(...args);
+}
+
+/**
+ * Every `every` answers, she writes down what this conversation has been about. Sixteen messages of
+ * history is not a memory: without this she forgets his job and what she told him last week, and
+ * then contradicts herself.
+ */
+async function summarise(bot: AiBotRow, matchId: string, toId: string, replies: number, every: number, log?: Logger) {
+  if (every <= 0 || replies % every !== 0) return;
+  if (!(await withinBudget())) return;
+  const thread = await getThread(matchId, bot.user_id);
+  const turns = await history(matchId, bot.user_id, Math.max(30, every * 3));
+  if (turns.length < 2) return; // nothing to write down yet
+  const started = Date.now();
+  const model = bot.model || (await getSettings()).ai.model;
+  try {
+    const raw = await askModel(
+      [
+        { role: 'system', content: `تو «${bot.name ?? 'یک کاربر'}» هستی و داری برای حافظهٔ خودت یادداشت می‌نویسی. فارسی و خیلی خلاصه.` },
+        ...(thread?.summary ? [{ role: 'user' as const, content: `خلاصهٔ قبلی: ${thread.summary}` }] : []),
+        ...turns,
+        { role: 'user', content: SUMMARY_ASK },
+      ],
+      { model, temperature: 0.4, maxTokens: 400, timeoutMs: 45_000 },
+    );
+    const summary: string[] = [];
+    const facts: Record<string, string> = {};
+    for (const line of raw.split('\n')) {
+      const text = line.trim();
+      if (/^خلاصه\s*[:：]/.test(text)) summary.push(text.replace(/^خلاصه\s*[:：]/, '').trim());
+      else if (/^نکته\s*[:：]/.test(text)) {
+        const [key, ...rest] = text.replace(/^نکته\s*[:：]/, '').split(/[=:：]/);
+        if (key?.trim() && rest.join(':').trim() && Object.keys(facts).length < 12) facts[key.trim().slice(0, 40)] = rest.join(':').trim().slice(0, 120);
+      } else if (summary.length && text) summary.push(text);
+    }
+    const text = summary.join(' ').slice(0, 2000);
+    if (!text && !Object.keys(facts).length) return;
+    const [last] = await sql<{ id: string }[]>`SELECT max(id)::text AS id FROM messages WHERE match_id = ${matchId}`;
+    await saveSummary(matchId, bot.user_id, text || (thread?.summary ?? ''), facts, last?.id ?? 0);
+    await logTurn({ botId: bot.user_id, matchId, kind: 'summary', model, reply: text, latencyMs: Date.now() - started });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message.slice(0, 200) : 'summary failed';
+    await logTurn({ botId: bot.user_id, matchId, kind: 'summary', model, error: msg, latencyMs: Date.now() - started });
+    log?.warn({ botId: bot.user_id, matchId, err: msg }, 'ai summary failed');
+  }
+}
+
+/**
+ * «گفتگوی آزمایشی» in the panel: exactly what she would answer, without a real person on the other
+ * side and without posting anything. The prompt comes back with it, because the prompt is the thing
+ * an admin actually needs to see when a profile answers oddly.
+ */
+export async function dryRun(botId: string, text: string): Promise<{ prompt: string; parts: string[]; dropped?: string; latencyMs: number }> {
+  const bot = await liveBot(botId);
+  if (!bot) throw notFound('این پروفایل پیدا نشد یا خاموش است');
+  const settings = await getSettings();
+  const written = await compose({
+    bot,
+    style: styleOf(bot),
+    turns: [{ role: 'user', content: text.slice(0, 1000) }],
+    peer: { name: 'آزمایش', birthdate: null, gender: 'male', bio: null },
+    replies: 0,
+    mode: 'reply',
+    temperature: settings.ai.temperature,
+    model: bot.model || settings.ai.model,
+  });
+  return { prompt: written.prompt, parts: written.parts, dropped: written.dropped, latencyMs: written.latencyMs };
 }
 
 /** Posts what she wrote, each message behind «در حال نوشتن…» for about as long as typing it takes. */

@@ -20,6 +20,10 @@ export interface Who {
   bio: string | null;
   persona: string;
   traits: Traits;
+  /** What she remembers of this conversation from before the last few messages. */
+  summary?: string;
+  /** The handful of things about him she should not forget. */
+  facts?: Record<string, unknown>;
 }
 
 export interface Peer {
@@ -117,9 +121,22 @@ export function systemPrompt(input: { me: Who; style: Style; peer: Peer | null; 
     .filter(Boolean)
     .join('، ');
 
+  const remembers = [
+    me.summary ? `از گفتگوهای قبلی‌تان یادت هست: ${me.summary}` : '',
+    me.facts && Object.keys(me.facts).length
+      ? `چیزهایی که دربارهٔ او می‌دانی: ${Object.entries(me.facts)
+          .slice(0, 12)
+          .map(([k, v]) => `${k}: ${String(v).slice(0, 80)}`)
+          .join('؛ ')}`
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
   return [
     who,
     [`${them}.`, peer?.bio ? `در پروفایلش نوشته: «${peer.bio}»` : ''].filter(Boolean).join(' '),
+    remembers,
     stage(she, replies, input.mode ?? 'reply'),
     LANGUAGE,
     `طرز نوشتن خودت:\n- ${describeStyle(style)}`,
@@ -146,6 +163,15 @@ export const OPEN_ASK = `[دستور] تو داری به کسی که تا حال
 - گرم و صمیمی نباش و تعریف از ظاهرش نکن.
 - سؤال سختی نپرس؛ یک جملهٔ ساده کافی است.
 فقط متن همان یک پیام را بنویس.`;
+
+/**
+ * Every dozen answers she writes down what the conversation has been about, because sixteen messages
+ * of history is not a memory: without this she forgets his job, his dog and what she told him last
+ * week, and then contradicts herself.
+ */
+export const SUMMARY_ASK = `[دستور] این گفتگو را برای حافظهٔ خودت خلاصه کن. دقیقاً همین دو نوع خط را بنویس و چیز دیگری ننویس:
+خلاصه: (سه تا پنج جملهٔ کوتاه: دربارهٔ چه چیزهایی حرف زدید، لحن گفتگو، چه قرارهایی گذاشتید)
+نکته: کلید = مقدار (هر چیز مهمی که باید یادت بماند؛ هر نکته در یک خط، حداکثر هشت خط. مثال: شغلش = معلم)`;
 
 /** A short nudge added to a second attempt, naming only what was wrong with the first. */
 export function retryNote(problems: string[]): string {

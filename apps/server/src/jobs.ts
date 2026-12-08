@@ -50,7 +50,9 @@ export async function cleanup(log?: Logger) {
     notifications += res.count;
     if (res.count < 5000) break;
   }
-  log?.info({ sessions: sessions.count, notifications }, 'cleanup done');
+  // the AI profiles' own request log: useful for a week or two, not for ever
+  const turns = await sql`DELETE FROM ai_turns WHERE created_at < now() - interval '30 days'`;
+  log?.info({ sessions: sessions.count, notifications, aiTurns: turns.count }, 'cleanup done');
 }
 
 /** An account was deleted: what is left of it elsewhere goes too. */

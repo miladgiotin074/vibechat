@@ -1,6 +1,6 @@
 'use client';
 
-import { Bot, ImagePlus, Pencil, Plus, Sparkles, Trash2, Wand2 } from 'lucide-react';
+import { Bot, ImagePlus, MessagesSquare, Pencil, Plus, Sparkles, Trash2, Wand2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { Avatar, Badge, Button, Card, Empty, ErrorBox, Field, Modal, PageHeader, Spinner, Toggle } from '@/components/ui';
 import { api, useApi } from '@/lib/api';
@@ -59,7 +59,14 @@ interface Bot {
 
 interface Page {
   items: Bot[];
-  config: { enabled: boolean; model: string; keySet: boolean; base: string; provider: string };
+  config: {
+    enabled: boolean;
+    model: string;
+    keySet: boolean;
+    base: string;
+    provider: string;
+    usage: { hour: number; day: number; perHour: number; perDay: number };
+  };
 }
 
 const AGE_OF = (birthdate: string | null) => {
@@ -120,6 +127,7 @@ export default function AiUsersPage() {
   const { data, error, mutate } = useApi<Page>('admin/v1/ai');
   const models = useApi<{ items: string[]; error: string | null }>('admin/v1/ai/models');
   const [open, setOpen] = useState<'new' | Bot | null>(null);
+  const [log, setLog] = useState<Bot | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<unknown>(null);
   const [test, setTest] = useState<{ ok: boolean; reply: string | null; error: string | null } | null>(null);
@@ -164,6 +172,21 @@ export default function AiUsersPage() {
           </>
         }
       />
+
+      <div className="mb-4 flex flex-wrap items-center gap-x-6 gap-y-1 rounded-xl bg-surface-2 px-4 py-3 text-sm text-muted">
+        <span>
+          مصرف این ساعت: <b className="text-fg">{fmtNum(data.config.usage.hour)}</b>
+          {data.config.usage.perHour > 0 ? ` از ${fmtNum(data.config.usage.perHour)}` : ' (بی‌سقف)'}
+        </span>
+        <span>
+          امروز: <b className="text-fg">{fmtNum(data.config.usage.day)}</b>
+          {data.config.usage.perDay > 0 ? ` از ${fmtNum(data.config.usage.perDay)}` : ' (بی‌سقف)'}
+        </span>
+        {(data.config.usage.perHour > 0 && data.config.usage.hour >= data.config.usage.perHour) ||
+        (data.config.usage.perDay > 0 && data.config.usage.day >= data.config.usage.perDay) ? (
+          <Badge tone="warn">سقف پر شده؛ پروفایل‌ها فعلاً ساکتند</Badge>
+        ) : null}
+      </div>
 
       <div className="mb-4 rounded-xl bg-surface-2 px-4 py-3 text-sm leading-7 text-muted">
         راه سریع‌تر: در تلگرام پیامی از کسی را به ربات فوروارد کنید تا فرستنده‌ی آن پیام با همان اسم و عکس پروفایل، به‌عنوان کاربر هوش مصنوعی (همیشه زن) ثبت
@@ -215,6 +238,9 @@ export default function AiUsersPage() {
                 </div>
                 <div className="flex items-center gap-2">
                   <Toggle checked={b.enabled} onChange={(v) => act(b.id, () => api.patch(`admin/v1/ai/${b.id}`, { enabled: v }))} />
+                  <Button size="sm" variant="soft" onClick={() => setLog(b)}>
+                    <MessagesSquare className="size-4" /> گفتگوها
+                  </Button>
                   <Button size="sm" variant="soft" onClick={() => setOpen(b)}>
                     <Pencil className="size-4" /> ویرایش
                   </Button>
@@ -237,6 +263,8 @@ export default function AiUsersPage() {
         )}
       </Card>
 
+      <LogModal bot={log} onClose={() => setLog(null)} />
+
       <BotModal
         open={open}
         models={models.data?.items ?? []}
@@ -248,6 +276,168 @@ export default function AiUsersPage() {
         }}
       />
     </>
+  );
+}
+
+interface Thread {
+  match_id: string;
+  peer_id: string;
+  peer_name: string | null;
+  state: 'active' | 'fading' | 'done' | 'blocked';
+  interest: number;
+  replies: number;
+  ignored: number;
+  followed_up: number;
+  opened_by_bot: boolean;
+  summary: string;
+  next_due_at: string | null;
+  due_reason: string | null;
+  updated_at: string;
+}
+
+interface TurnRow {
+  id: string;
+  match_id: string | null;
+  kind: string;
+  model: string;
+  prompt: string | null;
+  reply: string | null;
+  latency_ms: number | null;
+  error: string | null;
+  created_at: string;
+}
+
+const STATE_LABEL: Record<Thread['state'], string> = {
+  active: 'در جریان',
+  fading: 'دارد سرد می‌شود',
+  done: 'تمام شده',
+  blocked: 'بسته',
+};
+
+/**
+ * What one profile is actually doing: her conversations (and the off switch for each), the last
+ * requests she made, and a place to try a message on her without a real person on the other side.
+ */
+function LogModal({ bot, onClose }: { bot: Bot | null; onClose: () => void }) {
+  const threads = useApi<{ items: Thread[] }>(bot ? `admin/v1/ai/${bot.id}/threads` : null);
+  const turns = useApi<{ items: TurnRow[] }>(bot ? `admin/v1/ai/${bot.id}/turns?limit=25` : null);
+  const [text, setText] = useState('سلام خوبی؟');
+  const [tried, setTried] = useState<{ ok: boolean; parts: string[]; prompt: string; dropped?: string; error: string | null } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [shown, setShown] = useState(false);
+
+  useEffect(() => {
+    setTried(null);
+    setShown(false);
+  }, [bot]);
+
+  if (!bot) return null;
+  return (
+    <Modal open onClose={onClose} title={`${bot.name ?? ''} — گفتگوها و لاگ`} wide>
+      <div className="rounded-xl border border-line p-4">
+        <Field label="گفتگوی آزمایشی" hint="جواب واقعی مدل با همین شخصیت و سبک؛ جایی فرستاده نمی‌شود">
+          <div className="flex items-center gap-2">
+            <input className="field" value={text} onChange={(e) => setText(e.target.value)} />
+            <Button
+              variant="primary"
+              loading={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  setTried(await api.post(`admin/v1/ai/${bot.id}/dry-run`, { text }));
+                } catch (e) {
+                  setTried({ ok: false, parts: [], prompt: '', error: e instanceof Error ? e.message : 'ناموفق' });
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              <Wand2 className="size-4" /> امتحان کن
+            </Button>
+          </div>
+        </Field>
+        {tried && (
+          <div className="mt-3 text-sm leading-7">
+            {tried.ok && tried.parts.length ? (
+              <div className="space-y-1">
+                {tried.parts.map((p, i) => (
+                  <div key={i} className="inline-block rounded-2xl bg-surface-3 px-3 py-1.5">
+                    {p}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="text-danger">{tried.dropped ?? tried.error ?? 'جوابی نیامد'}</div>
+            )}
+            {tried.prompt && (
+              <button type="button" className="mt-2 text-xs text-muted underline" onClick={() => setShown(!shown)}>
+                {shown ? 'بستن متن دستور' : 'متن دستوری که به مدل داده شد'}
+              </button>
+            )}
+            {shown && <pre className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap rounded-xl bg-surface-2 p-3 text-xs leading-6">{tried.prompt}</pre>}
+          </div>
+        )}
+      </div>
+
+      <h3 className="mb-2 mt-5 text-sm font-semibold">گفتگوها</h3>
+      {!threads.data ? (
+        <Spinner />
+      ) : !threads.data.items.length ? (
+        <p className="text-sm text-muted">هنوز با کسی گفتگویی ندارد.</p>
+      ) : (
+        <div className="divide-y divide-line/60 rounded-xl border border-line">
+          {threads.data.items.map((th) => (
+            <div key={th.match_id} className="flex flex-wrap items-center gap-3 px-4 py-3 text-sm">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium">{th.peer_name ?? 'کاربر'}</span>
+                  <Badge tone={th.state === 'active' ? 'ok' : th.state === 'fading' ? 'warn' : undefined}>{STATE_LABEL[th.state]}</Badge>
+                  {th.opened_by_bot && <Badge>خودش شروع کرده</Badge>}
+                  {th.due_reason && <Badge tone="warn">در نوبت: {th.due_reason === 'followup' ? 'پیگیری' : 'پاسخ'}</Badge>}
+                </div>
+                <div className="mt-0.5 text-xs text-faint">
+                  علاقه {fmtNum(th.interest)} · {fmtNum(th.replies)} پاسخ
+                  {th.ignored ? ` · ${fmtNum(th.ignored)} بی‌جواب` : ''}
+                  {th.followed_up ? ' · پیگیری کرده' : ''} · {fmtAgo(th.updated_at)}
+                </div>
+                {th.summary && <div className="mt-1 line-clamp-2 text-xs text-muted">{th.summary}</div>}
+              </div>
+              <Button
+                size="sm"
+                variant="soft"
+                onClick={async () => {
+                  await api.post(`admin/v1/ai/${bot.id}/threads/${th.match_id}`, { state: th.state === 'done' ? 'active' : 'done' });
+                  await threads.mutate();
+                }}
+              >
+                {th.state === 'done' ? 'روشن کن' : 'خاموش کن'}
+              </Button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <h3 className="mb-2 mt-5 text-sm font-semibold">آخرین درخواست‌ها به مدل</h3>
+      {!turns.data ? (
+        <Spinner />
+      ) : !turns.data.items.length ? (
+        <p className="text-sm text-muted">هنوز چیزی ثبت نشده.</p>
+      ) : (
+        <div className="divide-y divide-line/60 rounded-xl border border-line">
+          {turns.data.items.map((r) => (
+            <div key={r.id} className="px-4 py-2.5 text-sm">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-faint">
+                <Badge tone={r.error ? 'danger' : undefined}>{r.kind}</Badge>
+                <span>{fmtAgo(r.created_at)}</span>
+                {r.latency_ms ? <span>{fmtNum(Math.round(r.latency_ms / 100) / 10)} ثانیه</span> : null}
+                {r.model ? <span dir="ltr">{r.model}</span> : null}
+              </div>
+              <div className={`mt-1 whitespace-pre-wrap leading-7 ${r.error ? 'text-danger' : ''}`}>{r.error ?? r.reply}</div>
+            </div>
+          ))}
+        </div>
+      )}
+    </Modal>
   );
 }
 

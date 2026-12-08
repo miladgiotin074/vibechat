@@ -10,7 +10,9 @@ import { savePhotoFor } from '../profile/routes.js';
 import { getSettings } from '../settings/settings.js';
 import { inventCharacter } from './character.js';
 import { normalizeSchedule } from './schedule.js';
-import { styleOf } from './reply.js';
+import { usage } from './budget.js';
+import { setState, threadsOf, turnsOf } from './memory.js';
+import { dryRun, styleOf } from './reply.js';
 import { createBot, deleteBot, getBot, listBots, testModel, updateBot } from './service.js';
 
 /**
@@ -105,7 +107,14 @@ export async function aiRoutes(app: FastifyInstance) {
     const bots = await listBots();
     return {
       items: bots.map((b) => dto(b, settings.ai)),
-      config: { enabled: settings.ai.enabled, model: settings.ai.model, keySet: hasLlmKey(), base: llmBase(), provider: llmProvider() },
+      config: {
+        enabled: settings.ai.enabled,
+        model: settings.ai.model,
+        keySet: hasLlmKey(),
+        base: llmBase(),
+        provider: llmProvider(),
+        usage: await usage(),
+      },
     };
   });
 
@@ -207,6 +216,45 @@ export async function aiRoutes(app: FastifyInstance) {
       req.body,
     );
     return inventCharacter(b);
+  });
+
+  /** Her conversations: how each is going, and what she owes it. */
+  app.get('/admin/v1/ai/:id/threads', { preHandler: allow() }, async (req) => {
+    const { id } = parse(z.object({ id: zUuid }), req.params);
+    await getBot(id);
+    return { items: await threadsOf(id, 60) };
+  });
+
+  /**
+   * The off switch for one conversation: she stops answering it, whatever her interest says. Putting
+   * it back to active books nothing — she answers again when he next writes.
+   */
+  app.post('/admin/v1/ai/:id/threads/:matchId', { preHandler: allow() }, async (req) => {
+    const { id, matchId } = parse(z.object({ id: zUuid, matchId: zUuid }), req.params);
+    const { state } = parse(z.object({ state: z.enum(['active', 'done']) }), req.body);
+    await getBot(id);
+    await setState(matchId, id, state);
+    await audit(req.admin.id, 'ai.thread', 'ai', id, { matchId, state });
+    return { ok: true };
+  });
+
+  /** The last requests this profile made: the prompt, the answer, how long it took, what failed. */
+  app.get('/admin/v1/ai/:id/turns', { preHandler: allow() }, async (req) => {
+    const { id } = parse(z.object({ id: zUuid }), req.params);
+    const { limit } = parse(z.object({ limit: z.coerce.number().int().min(1).max(100).default(40) }), req.query);
+    await getBot(id);
+    return { items: await turnsOf(id, limit) };
+  });
+
+  /** «گفتگوی آزمایشی»: what she would answer, with nobody on the other side and nothing posted. */
+  app.post('/admin/v1/ai/:id/dry-run', { preHandler: allow(), config: { rateLimit: { max: 30, timeWindow: '10 minutes' } } }, async (req) => {
+    const { id } = parse(z.object({ id: zUuid }), req.params);
+    const { text } = parse(z.object({ text: z.string().min(1).max(500) }), req.body);
+    try {
+      return { ok: true, ...(await dryRun(id, text)), error: null };
+    } catch (e) {
+      return { ok: false, prompt: '', parts: [], error: e instanceof Error ? e.message : 'آزمایش ناموفق بود' };
+    }
   });
 
   /** «Does it answer?» — one real call to the model, shown back in the panel. */

@@ -226,6 +226,35 @@ export async function noteReply(matchId: string, botId: string, lastSeenId: stri
     WHERE match_id = ${matchId} AND bot_id = ${botId}`;
 }
 
+/** What she will remember of this conversation once the last few messages have scrolled away. */
+export async function saveSummary(matchId: string, botId: string, summary: string, facts: Record<string, string>, upToId: string | number) {
+  await sql`
+    UPDATE ai_threads
+    SET summary = ${summary.slice(0, 4000)},
+        facts = ${sql.json(facts as never)},
+        summarised_at = greatest(summarised_at, ${String(upToId)}::bigint),
+        updated_at = now()
+    WHERE match_id = ${matchId} AND bot_id = ${botId}`;
+}
+
+/** Her conversations, for the panel: who, how it is going, and what is owed. */
+export async function threadsOf(botId: string, limit = 50) {
+  return sql`
+    SELECT t.match_id, t.peer_id, t.state, t.interest, t.replies, t.ignored, t.followed_up, t.opened_by_bot,
+           t.summary, t.next_due_at, t.due_reason, t.updated_at, u.name AS peer_name
+    FROM ai_threads t LEFT JOIN users u ON u.id = t.peer_id
+    WHERE t.bot_id = ${botId}
+    ORDER BY t.updated_at DESC
+    LIMIT ${limit}`;
+}
+
+/** The last requests this profile made, for the panel's log. */
+export async function turnsOf(botId: string, limit = 40) {
+  return sql`
+    SELECT id, match_id, kind, model, prompt, reply, latency_ms, error, created_at
+    FROM ai_turns WHERE bot_id = ${botId} ORDER BY id DESC LIMIT ${limit}`;
+}
+
 /** She let this one go. Four in a row and she has left the conversation for good. */
 export async function noteIgnored(matchId: string, botId: string, state: ThreadState) {
   await sql`

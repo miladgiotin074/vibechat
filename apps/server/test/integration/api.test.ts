@@ -965,7 +965,10 @@ describe('profiles the app runs itself', () => {
    * wire format — Ollama's `{message:{content}}` by default, or an OpenAI gateway's `{choices}`.
    * `body` is whatever came back, so a test can hand over a thinking-only or malformed answer.
    */
-  function fakeLlm(reply: string | Error, opts: { shape?: 'ollama' | 'openai'; body?: unknown; status?: number } = {}) {
+  function fakeLlm(
+    reply: string | Error | ((body: any) => string),
+    opts: { shape?: 'ollama' | 'openai'; body?: unknown; status?: number } = {},
+  ) {
     const seen: { url: string; body: any; auth: string | undefined }[] = [];
     const real = globalThis.fetch;
     globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
@@ -977,11 +980,12 @@ describe('profiles the app runs itself', () => {
         auth: new Headers(init?.headers as Record<string, string>).get('authorization') ?? undefined,
       });
       if (reply instanceof Error) return new Response('model exploded', { status: opts.status ?? 500 });
+      const text = typeof reply === 'function' ? reply(seen.at(-1)!.body) : reply;
       const body =
         opts.body ??
         (opts.shape === 'openai'
-          ? { choices: [{ message: { role: 'assistant', content: reply } }] }
-          : { model: 'test', message: { role: 'assistant', content: reply }, done: true });
+          ? { choices: [{ message: { role: 'assistant', content: text } }] }
+          : { model: 'test', message: { role: 'assistant', content: text }, done: true });
       return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
     }) as typeof globalThis.fetch;
     return { seen, restore: () => void (globalThis.fetch = real) };
@@ -1830,6 +1834,111 @@ describe('profiles the app runs itself', () => {
       }
       assert.equal(again.seen.length, 0, 'one a day is one a day');
     });
+  });
+
+  test('every dozen answers she writes the conversation down, so she still knows it next week', async () => {
+    const adminId = await admin();
+    const { createBot } = await import('../../src/modules/ai/service.js');
+    const { replyTurn } = await import('../../src/modules/ai/reply.js');
+    const botId = await createBot({ name: 'سوگند', gender: 'female', age: 26, style: TERSE }, adminId);
+    const him = await login();
+    await onboard(him.token, 'male', 29);
+    const matchId = (await call('POST', '/v1/discover/chat', him.token, { targetId: botId, text: 'سلام من معلمم' })).body.matchId as string;
+    await new Promise((r) => setTimeout(r, 80));
+
+    // summaryEvery = 1: she writes it down after this one answer
+    const fake = fakeLlm((body: any) =>
+      String(body.messages.at(-1).content).includes('خلاصه کن')
+        ? 'خلاصه: دربارهٔ کوه و قهوه حرف زدند و قرار شد آخر هفته حرف بزنند\nنکته: شغلش = معلم'
+        : 'سلام منم تازه رسیدم',
+    );
+    await withAi({ summaryEvery: 1 }, async () => {
+      try {
+        await replyTurn(matchId, botId, him.me.id);
+      } finally {
+        fake.restore();
+      }
+    });
+
+    const [thread] = await sql<{ summary: string; facts: Record<string, string>; summarised_at: string }[]>`
+      SELECT summary, facts, summarised_at::text AS summarised_at FROM ai_threads WHERE match_id = ${matchId} AND bot_id = ${botId}`;
+    assert.match(thread!.summary, /کوه و قهوه/, 'what the conversation was about');
+    assert.equal(thread!.facts['شغلش'], 'معلم', 'and the thing worth remembering about him');
+    assert.ok(Number(thread!.summarised_at) > 0, 'up to the message it covers');
+    const [logged] = await sql<{ n: number }[]>`
+      SELECT count(*)::int AS n FROM ai_turns WHERE bot_id = ${botId} AND kind = 'summary'`;
+    assert.equal(logged!.n, 1, 'and the panel can see it happened');
+
+    // the next answer is given the summary, not sixteen messages and a guess
+    const next = fakeLlm('باشه');
+    try {
+      await call('POST', `/v1/conversations/${matchId}/messages`, him.token, { text: 'یادت هست چی گفتم؟', clientId: 'memo1234abcd' });
+      await new Promise((r) => setTimeout(r, 80));
+      await replyTurn(matchId, botId, him.me.id);
+    } finally {
+      next.restore();
+    }
+    const prompt = next.seen[0]!.body.messages[0].content as string;
+    assert.match(prompt, /کوه و قهوه/, 'she remembers the conversation');
+    assert.match(prompt, /شغلش/, 'and what she knows about him');
+  });
+
+  test('the hourly ceiling makes them wait instead of running up a bill', async () => {
+    const adminId = await admin();
+    const { createBot } = await import('../../src/modules/ai/service.js');
+    const { replyTurn } = await import('../../src/modules/ai/reply.js');
+    const { usage } = await import('../../src/modules/ai/budget.js');
+    for (const key of await redis.keys('aicalls:*')) await redis.del(key);
+
+    const botId = await createBot({ name: 'یاسمن', gender: 'female', age: 24, style: TERSE }, adminId);
+    const one = await login();
+    await onboard(one.token, 'male', 27);
+    const two = await login();
+    await onboard(two.token, 'male', 28);
+    const first = (await call('POST', '/v1/discover/chat', one.token, { targetId: botId, text: 'سلام' })).body.matchId as string;
+    const second = (await call('POST', '/v1/discover/chat', two.token, { targetId: botId, text: 'سلام' })).body.matchId as string;
+    await new Promise((r) => setTimeout(r, 80));
+
+    await withAi({ callsPerHour: 1, summaryEvery: 0 }, async () => {
+      const fake = fakeLlm('سلام');
+      try {
+        await replyTurn(first, botId, one.me.id);
+        assert.equal(fake.seen.length, 1, 'the first answer costs one call');
+        // the hour's allowance is spent: the second conversation waits rather than failing
+        await replyTurn(second, botId, two.me.id);
+        assert.equal(fake.seen.length, 1, 'and the second asks nothing');
+      } finally {
+        fake.restore();
+      }
+      const now = await usage();
+      assert.deepEqual([now.hour, now.perHour], [1, 1]);
+      const [waiting] = await sql<{ wait: number; reason: string }[]>`
+        SELECT extract(epoch FROM next_due_at - now())::int AS wait, due_reason AS reason
+        FROM ai_threads WHERE match_id = ${second} AND bot_id = ${botId}`;
+      assert.equal(waiting!.reason, 'reply');
+      assert.ok(waiting!.wait > 10 * 60 && waiting!.wait <= 15 * 60, `it comes back in a quarter of an hour: ${waiting!.wait}s`);
+      const said = (await call('GET', `/v1/conversations/${second}/messages`, two.token)).body.items as { senderId: string }[];
+      assert.equal(said.filter((m) => m.senderId === botId).length, 0, 'and says nothing meanwhile');
+    });
+    for (const key of await redis.keys('aicalls:*')) await redis.del(key);
+  });
+
+  test('the panel can try a message on a profile without anyone on the other side', async () => {
+    const adminId = await admin();
+    const { createBot } = await import('../../src/modules/ai/service.js');
+    const { dryRun } = await import('../../src/modules/ai/reply.js');
+    const botId = await createBot({ name: 'دلارام', gender: 'female', age: 25, style: TERSE, traits: { city: 'اصفهان' } }, adminId);
+    const fake = fakeLlm('سلام خوبم');
+    let tried;
+    try {
+      tried = await dryRun(botId, 'سلام کجایی؟');
+    } finally {
+      fake.restore();
+    }
+    assert.deepEqual(tried!.parts, ['سلام خوبم']);
+    assert.match(tried!.prompt, /ساکن اصفهان/, 'the prompt comes back too, which is what an admin needs to see');
+    const posted = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM messages WHERE sender_id = ${botId}`;
+    assert.equal(posted[0]!.n, 0, 'and nothing was sent to anybody');
   });
 
   test('a name prefix, quotes and a stage direction are stripped off the answer', async () => {

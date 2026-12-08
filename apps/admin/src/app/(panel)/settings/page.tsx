@@ -25,6 +25,10 @@ interface Settings {
     leadNewcomerHours: number;
     leadCount: number;
     followupsPerDay: number;
+    openersPerDay: number;
+    callsPerHour: number;
+    callsPerDay: number;
+    summaryEvery: number;
     nightSleep: boolean;
     sleepAt: number;
     wakeAt: number;
@@ -346,6 +350,30 @@ export default function SettingsPage() {
           <p className="rounded-xl bg-surface-2 p-3 text-sm leading-7 text-muted sm:col-span-2">
             آقایان، چه تازه ثبت‌نام کرده باشند چه نه، اول همهٔ پروفایل‌های هوش مصنوعی را می‌بینند که هنوز رد نکرده‌اند و بهشان پیام نداده‌اند. بعد بقیهٔ کاربران می‌آیند. خانم‌ها این صف را ندارند.
           </p>
+          <NumberField
+            label="سقف درخواست در ساعت"
+            hint="مجموع درخواست‌های همهٔ پروفایل‌ها به مدل در هر ساعت (۰ = بی‌سقف). پر که شد، ساکت می‌مانند"
+            value={s.ai.callsPerHour}
+            onChange={(v) => setIn('ai', { callsPerHour: v })}
+          />
+          <NumberField
+            label="سقف درخواست در روز"
+            hint="۰ = بی‌سقف"
+            value={s.ai.callsPerDay}
+            onChange={(v) => setIn('ai', { callsPerDay: v })}
+          />
+          <NumberField
+            label="خلاصه‌نویسی هر چند پاسخ"
+            hint="برای این‌که گفتگوهای قدیمی را یادش بماند و خودش را نقض نکند (۰ = هیچ‌وقت)"
+            value={s.ai.summaryEvery}
+            onChange={(v) => setIn('ai', { summaryEvery: v })}
+          />
+          <NumberField
+            label="شروع گفتگو در روز (هر پروفایل)"
+            hint="به چند نفر در روز خودش اول پیام بدهد (۰ = هیچ‌وقت). هر نفر حداکثر هر دو هفته یک‌بار و فقط از یک پروفایل"
+            value={s.ai.openersPerDay}
+            onChange={(v) => setIn('ai', { openersPerDay: v })}
+          />
           <NumberField
             label="پیگیری در روز (هر پروفایل)"
             hint="اگر جواب آخرین پیامش را نداده باشند، چند گفتگو را در روز دوباره پیگیری کند (۰ = هیچ‌وقت)"

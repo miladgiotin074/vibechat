@@ -80,6 +80,11 @@ export const SettingsSchema = z.object({
      * awake.
      */
     followupsPerDay: z.number().int().min(0).max(20),
+    /** Model calls allowed per hour and per day, across every profile (0 = no ceiling). */
+    callsPerHour: z.number().int().min(0).max(100_000),
+    callsPerDay: z.number().int().min(0).max(1_000_000),
+    /** After this many answers in one conversation, she writes herself a summary of it (0 = never). */
+    summaryEvery: z.number().int().min(0).max(100),
     /**
      * How many people a day one profile may write to out of the blue (0 = never, and that is the
      * default: it is the one thing here that reaches someone who did not ask for it). Each person
@@ -158,6 +163,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
     leadNewcomerHours: 48,
     leadCount: 3,
     followupsPerDay: 2,
+    callsPerHour: 300,
+    callsPerDay: 3000,
+    summaryEvery: 12,
     openersPerDay: 0,
     nightSleep: true,
     sleepAt: 1470,
