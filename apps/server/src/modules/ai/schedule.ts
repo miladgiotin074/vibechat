@@ -4,7 +4,7 @@
  * waking hour, and the hours it is at work or in class — all in Tehran time, which is the clock its
  * side of the conversation lives on (`dayKey()` in lib/redis.ts is the same timezone).
  *
- * The schedule is plain data so it can sit in `ai_bots.schedule` (migration 034). Until a profile
+ * The schedule is plain data so it can sit in `ai_bots.schedule` (migration 036). Until a profile
  * has one of its own, `defaultSchedule()` derives a stable one from its id, so two profiles do not
  * keep identical hours and neither changes its habits between restarts.
  */
