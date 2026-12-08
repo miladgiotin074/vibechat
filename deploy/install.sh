@@ -154,6 +154,18 @@ if [[ $(get_env S3_ENDPOINT) == http://minio:9000 ]]; then
   ok "photos are now stored on this server (MinIO is gone)"
 fi
 
+# The AI profiles used to talk to an OpenAI-compatible gateway; they now speak Ollama's own API.
+# An .env from before that has no LLM_PROVIDER line, so point it at ollama.com — unless someone has
+# deliberately chosen a provider, which is left alone.
+if [[ -z $(get_env LLM_PROVIDER) ]]; then
+  set_env LLM_PROVIDER ollama
+  set_env LLM_BASE_URL https://ollama.com
+  if [[ -n $(get_env LLM_API_KEY) ]]; then
+    warn "the AI profiles now use ollama.com: put a key from https://ollama.com/settings/keys in LLM_API_KEY (the old one will not work)"
+  fi
+  ok "AI profiles now talk to https://ollama.com"
+fi
+
 # Secrets: generated once, never replaced (changing them would log everyone out or lock the data).
 for key in JWT_SECRET ADMIN_JWT_SECRET BOT_WEBHOOK_SECRET POSTGRES_PASSWORD REDIS_PASSWORD; do
   v=$(get_env $key)
