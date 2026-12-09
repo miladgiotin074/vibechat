@@ -42,6 +42,7 @@ interface Detail {
   verifiedViaPhone: boolean;
   reverifyRequired: boolean;
   sessionBreaks: number;
+  sessionChanceUsedAt: string | null;
   verifiedPhone: string | null;
   hasTelegramSession: boolean;
   telegramMtprotoSession: string | null;
@@ -281,6 +282,7 @@ export default function UserDetailPage() {
               {u.verified ? <Badge tone="ok">تأییدشده</Badge> : <Badge tone="warn">تأیید نشده</Badge>}
               {u.reverifyRequired && <Badge tone="danger">سشن تلگرام خراب — برنامه برایش بسته است</Badge>}
               {u.sessionBreaks > 0 && <Badge tone={u.sessionBreaks >= 2 ? 'warn' : 'muted'}>{u.sessionBreaks} بار خروج از سشن</Badge>}
+              {u.sessionChanceUsedAt && <Badge tone="warn">فرصت آخرش را گرفته</Badge>}
               {u.sessionReviewedAt && <Badge tone="info">بازبینی‌شده</Badge>}
               {u.mahram && <Badge tone="violet">محرم</Badge>}
               {u.shadowBanned && <Badge tone={u.shadowAuto ? 'warn' : 'danger'}>{u.shadowAuto ? 'بن سایه‌ی خودکار — منتظر بررسی' : 'بن سایه'}</Badge>}

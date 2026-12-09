@@ -6,9 +6,9 @@
 import { sql } from '../../lib/db.js';
 import { redis } from '../../lib/redis.js';
 import { invalidateUser } from '../auth/guard.js';
-import { pushSessionBroken } from '../bot/push.js';
+import { pushSessionBroken, pushSessionChanceGiven } from '../bot/push.js';
 import { getSettings } from '../settings/settings.js';
-import { banUser } from '../users/lifecycle.js';
+import { banUser, unbanUser } from '../users/lifecycle.js';
 import { probeTelegramSession } from './telegram.js';
 
 /** Just enough of a logger, so both a pino logger and Fastify's request logger fit. */
@@ -33,8 +33,15 @@ const PROBE_PAUSE_MS = 300;
  * verification left behind (the session string, the phone, the 2FA password) is dropped — exactly
  * what un-verifying by hand does, plus the lock.
  */
+/**
+ * The reason written on a block for losing the session too often. Fixed text, because the one last
+ * chance is only offered for *this* block — an account a moderator blocked does not get a button
+ * in its chat that lets it back in.
+ */
+export const SESSION_BAN_REASON = 'خروج مکرر از نشست تأیید حساب';
+
 async function sessionExpired(userId: string) {
-  const [row] = await sql<{ breaks: number }[]>`
+  const [row] = await sql<{ breaks: number; chance: Date | null }[]>`
     UPDATE users
     SET verified = false, verified_at = null, verified_via_phone = false,
         verified_phone = null, telegram_mtproto_session = null,
@@ -42,7 +49,7 @@ async function sessionExpired(userId: string) {
         reverify_required = true, session_breaks = session_breaks + 1,
         session_checked_at = now(), updated_at = now()
     WHERE id = ${userId}
-    RETURNING session_breaks AS breaks`;
+    RETURNING session_breaks AS breaks, session_chance_used_at AS chance`;
   await invalidateUser(userId);
   if (!row) return;
 
@@ -51,12 +58,47 @@ async function sessionExpired(userId: string) {
   const { verification } = await getSettings();
   const limit = verification.banAfterSessionBreaks;
   const banning = limit > 0 && row.breaks >= limit;
-  const kind = banning ? 'banned' : limit > 1 && row.breaks === limit - 1 ? 'warning' : 'notice';
+  const kind = banning
+    ? row.chance
+      ? 'banned_final' // the one last chance was spent already
+      : 'banned'
+    : limit > 1 && row.breaks === limit - 1
+      ? 'warning'
+      : 'notice';
   // the message goes first: a blocked account is sent nothing
   await pushSessionBroken(userId, kind, row.breaks).catch(() => undefined);
   if (banning) {
-    await banUser(userId, `خروج مکرر از نشست تأیید حساب (${row.breaks} بار) — شناسایی به‌عنوان اکانت جعلی`);
+    await banUser(userId, `${SESSION_BAN_REASON} (${row.breaks} بار) — شناسایی به‌عنوان اکانت جعلی`);
   }
+}
+
+export type LastChance = 'given' | 'already_used' | 'not_blocked' | 'unknown';
+
+/**
+ * «یک فرصت آخر» from the bot. The account comes back where it was — blocked only for losing its
+ * session — and goes straight behind «تأیید حساب» again, because it still has no session to prove
+ * anything with. Once per account, for ever: `session_chance_used_at` is both the record and the
+ * lock, and it is set in the same statement that unblocks, so pressing the button twice gives
+ * nothing the second time.
+ */
+export async function takeLastChance(telegramId: string | number): Promise<LastChance> {
+  const [user] = await sql<{ id: string; status: string; reason: string | null; chance: Date | null }[]>`
+    SELECT id, status, ban_reason AS reason, session_chance_used_at AS chance
+    FROM users WHERE telegram_id = ${String(telegramId)}`;
+  if (!user) return 'unknown';
+  if (user.chance) return 'already_used';
+  // only this block, and only while it is in force
+  if (user.status !== 'banned' || !(user.reason ?? '').startsWith(SESSION_BAN_REASON)) return 'not_blocked';
+
+  const claimed = await sql`
+    UPDATE users SET session_chance_used_at = now(), reverify_required = true, updated_at = now()
+    WHERE id = ${user.id} AND session_chance_used_at IS NULL
+    RETURNING 1`;
+  if (!claimed.length) return 'already_used';
+  await unbanUser(user.id);
+  await invalidateUser(user.id);
+  await pushSessionChanceGiven(user.id).catch(() => undefined);
+  return 'given';
 }
 
 /** Tried and it answered (or the network got in the way): remember when, so the sweep moves on. */

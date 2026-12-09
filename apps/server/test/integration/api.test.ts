@@ -2088,8 +2088,8 @@ describe('«تأیید حساب»', () => {
     assert.equal((await call('GET', '/v1/discover?limit=5', him.token)).status, 200, 'and then the app opens again');
   });
 
-  test('the bot explains the first time, warns the second, and the third is a block', async () => {
-    const { auditDueSessions } = await import('../../src/modules/verification/sessionAudit.js');
+  test('the bot explains the first time, warns the second, and the third is a block with one way back', async () => {
+    const { auditDueSessions, takeLastChance } = await import('../../src/modules/verification/sessionAudit.js');
     const him = await raw('male');
     /** Verified with Telegram, with a session string that cannot survive a probe. */
     const verifyWithTelegram = async () => {
@@ -2134,6 +2134,33 @@ describe('«تأیید حساب»', () => {
     assert.equal(three!.status, 'banned');
     assert.match(three!.reason ?? '', /اکانت جعلی/, 'and the panel can see why');
     assert.equal((await call('GET', '/v1/me', him.token)).status, 403, 'his session is gone with the account');
+    assert.match(mine()[0]!, /یک فرصت آخر/, 'but he is offered one way back');
+
+    // «یک فرصت آخر»: the account comes back, straight behind verification
+    botMessages.length = 0;
+    assert.equal(await takeLastChance(him.tgId), 'given');
+    const [back] = await sql<{ status: string; reverify: boolean; chance: Date | null; reason: string | null }[]>`
+      SELECT status, reverify_required AS reverify, session_chance_used_at AS chance, ban_reason AS reason
+      FROM users WHERE id = ${him.me.id}`;
+    assert.equal(back!.status, 'active', 'not blocked any more');
+    assert.equal(back!.reverify, true, 'but nothing opens until he verifies');
+    assert.equal(back!.reason, null);
+    assert.ok(back!.chance, 'and the chance is spent');
+    assert.match(mine()[0] ?? '', /حسابت برگشت/, 'and he is told, with what to do next');
+
+    // once, ever
+    assert.equal(await takeLastChance(him.tgId), 'already_used', 'the button gives nothing a second time');
+
+    // and the next break is the end of it
+    botMessages.length = 0;
+    await verifyWithTelegram();
+    await auditDueSessions({ staleMinutes: 1, limit: 5 });
+    const [done] = await sql<{ status: string; breaks: number }[]>`
+      SELECT status, session_breaks AS breaks FROM users WHERE id = ${him.me.id}`;
+    assert.deepEqual([done!.status, done!.breaks], ['banned', 4]);
+    assert.match(mine()[0]!, /برای همیشه/, 'and the last message says so');
+    assert.doesNotMatch(mine()[0]!, /فرصت آخر می‌خواهم/, 'with nothing left to press');
+    assert.equal(await takeLastChance(him.tgId), 'already_used');
   });
 
   test('a man who never verified is not locked out — he just runs out of free messages', async () => {

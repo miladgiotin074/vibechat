@@ -90,27 +90,50 @@ export async function pushImportant(userId: string, title: string, body?: string
  * The tone is deliberate: explain, then ask, then warn. Nobody logs out of Telegram to annoy us,
  * and a user who reads «حسابت مسدود شد» without ever being told why has been treated badly.
  */
-export async function pushSessionBroken(userId: string, kind: 'notice' | 'warning' | 'banned', breaks: number) {
+export async function pushSessionBroken(userId: string, kind: 'notice' | 'warning' | 'banned' | 'banned_final', breaks: number) {
   const { support } = await getSettings();
   const helpdesk = support.telegram ? `
 
 اگر فکر می‌کنی اشتباهی شده، به پشتیبانی پیام بده: @${escapeHtml(support.telegram)}` : '';
 
-  if (kind === 'banned') {
+  if (kind === 'banned' || kind === 'banned_final') {
+    const times = breaks.toLocaleString('fa-IR');
     // sent before the account is actually blocked, because a blocked account gets no messages
-    await pushTelegram(userId, 'important', {
-      text:
-        `🚫 <b>حساب تو در Vibe مسدود شد</b>
+    if (kind === 'banned') {
+      await pushTelegram(userId, 'important', {
+        text:
+          `🚫 <b>حساب تو در Vibe مسدود شد</b>
 
 ` +
-        `${breaks.toLocaleString('fa-IR')} بار از نشست تلگرامی که حسابت را با آن تأیید کرده بودی خارج شدی. ` +
-        `همان‌طور که بار قبل گفتیم، این حساب به‌عنوان اکانت جعلی شناسایی شد و دسترسی‌اش بسته شد.
+          `${times} بار از نشست تلگرامی که حسابت را با آن تأیید کرده بودی خارج شدی. ` +
+          `همان‌طور که بار قبل گفتیم، این حساب به‌عنوان اکانت جعلی شناسایی شد و دسترسی‌اش بسته شد.
+
+` +
+          `<b>یک فرصت آخر داری.</b> با دکمهٔ پایین حسابت همین حالا برمی‌گردد و فقط باید یک بار دیگر «تأیید حساب» را کامل کنی. ` +
+          `گفتگوها و پیام‌هایت هم سر جای خودشان است.
+
+` +
+          `این فرصت فقط یک بار است؛ اگر بعد از آن دوباره از نشست تلگرامت خارج شوی، حساب برای همیشه بسته می‌شود.`,
+        button: { text: '🙏 یک فرصت آخر می‌خواهم', callback: 'vchance' },
+        media: 'system',
+        cooldownKey: `sbk:ban:${userId}`,
+        cooldownS: 86400,
+      });
+      return;
+    }
+    await pushTelegram(userId, 'important', {
+      text:
+        `🚫 <b>حساب تو در Vibe برای همیشه مسدود شد</b>
+
+` +
+        `${times} بار از نشست تلگرامی که حسابت را با آن تأیید کرده بودی خارج شدی، و فرصت آخرت را هم قبلاً گرفته بودی. ` +
+        `این حساب به‌عنوان اکانت جعلی شناسایی شد و دیگر باز نمی‌شود.
 
 ` +
         `<i>تأیید حساب تنها چیزی است که جلوی اکانت‌های جعلی و مزاحم را می‌گیرد؛ اعتبارش هم به همان نشست تلگرام بند است.</i>` +
         helpdesk,
       media: 'system',
-      cooldownKey: `sbk:ban:${userId}`,
+      cooldownKey: `sbk:banfinal:${userId}`,
       cooldownS: 86400,
     });
     return;
@@ -159,6 +182,22 @@ export async function pushSessionBroken(userId: string, kind: 'notice' | 'warnin
     media: 'system',
     cooldownKey: `sbk:notice:${userId}`,
     cooldownS: 3600,
+  });
+}
+
+/** They pressed «یک فرصت آخر» and the account is back, locked behind one more verification. */
+export async function pushSessionChanceGiven(userId: string) {
+  await pushTelegram(userId, 'important', {
+    text:
+      `✅ <b>حسابت برگشت</b>
+
+` +
+      `این فرصت آخر بود. وارد Vibe شو و «تأیید حساب» را کامل کن تا همه‌چیز باز شود — و این بار از آن نشست تلگرام خارج نشو.
+
+` +
+      `گفتگوها و پیام‌هایت دست‌نخورده‌اند.`,
+    button: { text: '🔐 تأیید حساب' },
+    media: 'system',
   });
 }
 

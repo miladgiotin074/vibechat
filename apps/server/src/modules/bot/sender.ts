@@ -25,7 +25,8 @@ export function keyboardFor(button?: BotButton | BotButton[]): InlineKeyboard | 
   const kb = new InlineKeyboard();
   list.forEach((b, i) => {
     if (i) kb.row();
-    if (!b.url && !b.startParam && env.MINIAPP_URL.startsWith('https://')) kb.webApp(b.text, env.MINIAPP_URL);
+    if (b.callback) kb.text(b.text, b.callback);
+    else if (!b.url && !b.startParam && env.MINIAPP_URL.startsWith('https://')) kb.webApp(b.text, env.MINIAPP_URL);
     else kb.url(b.text, b.url ?? miniAppLink(b.startParam));
   });
   return kb;

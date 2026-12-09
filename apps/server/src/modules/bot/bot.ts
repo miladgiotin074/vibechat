@@ -138,6 +138,20 @@ export function getBot(): Bot | null {
   });
 
   // An admin forwarded a message: offer to make an AI profile out of its sender.
+  // «یک فرصت آخر» under the message that said the account was blocked for losing its session.
+  bot.callbackQuery('vchance', async (ctx) => {
+    const { takeLastChance } = await import('../verification/sessionAudit.js');
+    const result = await takeLastChance(ctx.from.id);
+    const said: Record<string, string> = {
+      given: '✅ حسابت برگشت. حالا تأیید حساب را کامل کن.',
+      already_used: 'فرصت آخرت را قبلاً گرفته بودی.',
+      not_blocked: 'حساب تو مسدود نیست.',
+      unknown: 'حسابی با این تلگرام پیدا نشد.',
+    };
+    await ctx.answerCallbackQuery({ text: said[result] ?? '', show_alert: result !== 'given' });
+    if (result === 'given') await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => undefined);
+  });
+
   bot.callbackQuery(/^ain:([A-Za-z0-9_-]{6,20})$/, (ctx) => createFromForward(ctx, ctx.match[1]!));
   bot.callbackQuery(/^aix:([A-Za-z0-9_-]{6,20})$/, (ctx) => discardForward(ctx, ctx.match[1]!));
 

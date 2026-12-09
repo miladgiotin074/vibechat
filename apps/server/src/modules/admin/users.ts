@@ -41,6 +41,8 @@ function userRow(u: Record<string, any>, role: string) {
     sessionCheckedAt: u.session_checked_at,
     /** How many times this account has lost the Telegram session its verification rested on. */
     sessionBreaks: u.session_breaks,
+    /** When they used the one «last chance» after being blocked for it (null = still unused). */
+    sessionChanceUsedAt: u.session_chance_used_at,
     verifiedPhone: showPrivate(role) ? (u.verified_phone as string | null) : null,
     hasTelegramSession: showPrivate(role) ? Boolean(u.telegram_mtproto_session) : false,
     /** shadow-banned automatically after several reports; waiting for a moderator's decision */

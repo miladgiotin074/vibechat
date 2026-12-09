@@ -53,6 +53,8 @@ export interface BotButton {
   /** Opens the Mini App at this start parameter (t.me/<bot>/<app>?startapp=…). */
   startParam?: string;
   url?: string;
+  /** Callback data: the button does something in the bot instead of opening anything. */
+  callback?: string;
 }
 
 export interface BotMessage {
