@@ -37,6 +37,8 @@ import { trustSweep } from './modules/safety/service.js';
 import { expirePosts } from './modules/wall/service.js';
 import { publishToGroup, syncGroupMessage } from './modules/wall/telegram.js';
 import { processGroupInviteRun, requeueStaleInviteRuns } from './modules/verification/groupInvite.js';
+import { auditDueSessions } from './modules/verification/sessionAudit.js';
+import { getSettings } from './modules/settings/settings.js';
 import { processMutualBroadcast, requeueStaleBroadcasts } from './modules/verification/mutualBroadcast.js';
 import { bullConnection, closeRedis } from './lib/redis.js';
 import { deleteObjects } from './lib/storage.js';
@@ -61,6 +63,11 @@ async function handle(job: Job<JobData | Scheduled>) {
       return announce(data.announcementId, log);
     case 'ai-tick':
       return handOutAiTurns();
+    case 'session-check': {
+      const { verification } = await getSettings();
+      await auditDueSessions({ staleMinutes: verification.sessionCheckMinutes }, log);
+      return;
+    }
     case 'ai-sweep':
       await sweepFollowups(log);
       return void (await sweepOpeners(log));
@@ -111,6 +118,8 @@ await queue.upsertJobScheduler('trust-sweep', { every: 60 * 60_000 }, { name: 't
 await queue.upsertJobScheduler('tg-invite-recover', { every: 60_000 }, { name: 'tg-invite-recover', data: { name: 'tg-invite-recover' } });
 await queue.upsertJobScheduler('ai-tick', { every: 60_000 }, { name: 'ai-tick', data: { name: 'ai-tick' } });
 await queue.upsertJobScheduler('ai-sweep', { every: 20 * 60_000 }, { name: 'ai-sweep', data: { name: 'ai-sweep' } });
+// Broken Telegram sessions: look every five minutes, a handful at a time (see sessionAudit.ts).
+await queue.upsertJobScheduler('session-check', { every: 5 * 60_000 }, { name: 'session-check', data: { name: 'session-check' } });
 // 18:00 Tehran time: the evening is when people open dating apps
 await queue.upsertJobScheduler('comeback', { pattern: '0 18 * * *', tz: 'Asia/Tehran' }, { name: 'comeback', data: { name: 'comeback' } });
 

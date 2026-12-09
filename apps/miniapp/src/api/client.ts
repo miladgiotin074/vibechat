@@ -101,6 +101,8 @@ export async function request<T>(
   const data = text ? (JSON.parse(text) as unknown) : null;
   if (!res.ok) {
     const err = (data ?? {}) as Partial<ApiErrorBody>;
+    // the Telegram session behind «تأیید حساب» has broken: whatever screen we are on, the app shuts
+    if (res.status === 403 && err.code === 'reverify_required') onLocked?.();
     throw new ApiError(res.status, err.code ?? 'error', err.message ?? 'خطایی رخ داد. دوباره تلاش کن.', err.details);
   }
   return data as T;
@@ -120,5 +122,9 @@ export const api = {
 export function wsUrl(): string {
   return API_URL.replace(/^http/, 'ws') + '/v1/ws?access_token=' + encodeURIComponent(tokens?.accessToken ?? '');
 }
+
+/** Called when the server says this account has to verify again before anything else works. */
+let onLocked: (() => void) | null = null;
+export const setLockHandler = (fn: () => void) => void (onLocked = fn);
 
 export const errorMessage = (e: unknown) => (e instanceof ApiError ? e.message : 'خطایی رخ داد. دوباره تلاش کن.');

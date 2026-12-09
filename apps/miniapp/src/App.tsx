@@ -1,7 +1,7 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ApiError, api, request, setRelogin, setSession } from '@/api/client';
-import { fetchGate, keys, queryClient, setMe, useGate, useMe } from '@/api/queries';
+import { ApiError, api, request, setLockHandler, setRelogin, setSession } from '@/api/client';
+import { fetchGate, getMe, keys, queryClient, setMe, useGate, useMe } from '@/api/queries';
 import type { AuthResponse, Meta } from '@/api/types';
 import { fontsReady, imagesReady, upTo } from '@/lib/preload';
 import { forgetHomeTour } from '@/lib/tour';
@@ -10,6 +10,7 @@ import { useDeck } from '@/screens/discover/deck';
 import { Onboarding } from '@/screens/onboarding/Onboarding';
 import { Welcome } from '@/screens/onboarding/Welcome';
 import { JoinGate } from '@/screens/gate/JoinGate';
+import { Reverify } from '@/screens/verify/Reverify';
 import { Shell } from '@/screens/Shell';
 import { handleBack, nav, useNav } from '@/store/nav';
 import { initTelegram, onAppResume, onBackButton, ready, setBackButton, type Launch } from '@/telegram/tg';
@@ -75,6 +76,13 @@ export function App() {
       setSession(auth);
       setRelogin(login);
       setMe(auth.user);
+      // Its Telegram session broke: every other endpoint answers 403, so there is nothing to
+      // preload and no socket to open — just the wall, and the Telegram login behind it.
+      if (auth.user.reverifyRequired) {
+        ready();
+        await upTo(3000, fonts);
+        return setBoot({ stage: 'ready', launch });
+      }
       if (auth.user.status === 'onboarding') forgetHomeTour();
       void queryClient.prefetchQuery({ queryKey: keys.meta, queryFn: () => api.get<Meta>('/v1/meta') });
       // The spinner stays until the first screen can be shown whole: the font in every weight, and
@@ -127,6 +135,10 @@ export function App() {
   useEffect(() => {
     if (started.current) return;
     started.current = true;
+    setLockHandler(() => {
+      const current = getMe();
+      if (current && !current.reverifyRequired) setMe({ ...current, reverifyRequired: true });
+    });
     void start();
   }, [start]);
 
@@ -147,7 +159,7 @@ export function App() {
 
   const user = me.data;
   // after sign-up (and on every launch): the required channels come before the app itself
-  const gateOn = boot.stage === 'ready' && user?.status === 'active';
+  const gateOn = boot.stage === 'ready' && user?.status === 'active' && !user.reverifyRequired;
   const gate = useGate(gateOn);
   // People can leave a required channel at any time: besides every launch, check again whenever the
   // app comes back from the background (Telegram keeps a minimized Mini App alive). A failed check
@@ -157,7 +169,7 @@ export function App() {
     return onAppResume(() => void queryClient.fetchQuery({ queryKey: keys.gate, queryFn: fetchGate, staleTime: 0 }).catch(() => undefined));
   }, [gateOn]);
   let content: React.ReactNode;
-  if (boot.stage === 'loading' || (boot.stage === 'ready' && !user) || (user?.status === 'active' && gate.isPending && gate.fetchStatus !== 'idle')) {
+  if (boot.stage === 'loading' || (boot.stage === 'ready' && !user) || (gateOn && gate.isPending && gate.fetchStatus !== 'idle')) {
     content = <Splash key="splash" />;
   } else if (boot.stage === 'error') {
     content = <BootError key="error" {...boot} onRetry={start} />;
@@ -167,6 +179,8 @@ export function App() {
     ) : (
       <Welcome key="welcome" onStart={() => setWelcomed(true)} />
     );
+  } else if (user!.reverifyRequired) {
+    content = <Reverify key="reverify" />;
   } else if (gate.data && !gate.data.ok) {
     content = <JoinGate key="gate" status={gate.data} />;
   } else {

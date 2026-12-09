@@ -36,6 +36,9 @@ function userRow(u: Record<string, any>, role: string) {
     /** «محرم»: may filter Discover down to the accounts that are not verified */
     mahram: u.mahram,
     verifiedViaPhone: u.verified_via_phone,
+    /** Verified once, then the Telegram session broke: the app is shut for them until they redo it. */
+    reverifyRequired: u.reverify_required,
+    sessionCheckedAt: u.session_checked_at,
     verifiedPhone: showPrivate(role) ? (u.verified_phone as string | null) : null,
     hasTelegramSession: showPrivate(role) ? Boolean(u.telegram_mtproto_session) : false,
     /** shadow-banned automatically after several reports; waiting for a moderator's decision */
@@ -61,6 +64,8 @@ export async function adminUserRoutes(app: FastifyInstance) {
         /** 'auto': shadow-banned by reports and not reviewed yet; 'true': any shadow ban */
         shadow: z.enum(['auto', 'true']).optional(),
         verified: z.enum(['true', 'false']).optional(),
+        /** Only the accounts whose Telegram session broke and who have not verified again yet. */
+        reverify: z.enum(['true']).optional(),
         mahram: z.enum(['true']).optional(),
         page: z.coerce.number().int().optional(),
         pageSize: z.coerce.number().int().optional(),
@@ -75,6 +80,7 @@ export async function adminUserRoutes(app: FastifyInstance) {
       ${q.gender ? sql`AND u.gender = ${q.gender}` : sql``}
       ${q.shadow === 'auto' ? sql`AND u.shadow_auto` : q.shadow === 'true' ? sql`AND u.shadow_banned` : sql``}
       ${q.verified ? sql`AND u.verified = ${q.verified === 'true'}` : sql``}
+      ${q.reverify ? sql`AND u.reverify_required` : sql``}
       ${q.mahram ? sql`AND u.mahram` : sql``}
       ${
         term
@@ -166,6 +172,9 @@ export async function adminUserRoutes(app: FastifyInstance) {
     if (body.verified !== undefined) {
       values.verified = body.verified;
       values.verified_at = body.verified ? new Date() : null;
+      // An admin's decision is the end of it: verified by hand means the app opens again without a
+      // Telegram session, and un-verifying by hand is the ordinary gate, not the hard one.
+      values.reverify_required = false;
       if (!body.verified) {
         values.verified_via_phone = false;
         values.verified_phone = null;

@@ -24,6 +24,28 @@ const STALE_MS = 90_000;
 /** Telegram is not in a hurry: pause between logins. */
 const PROBE_PAUSE_MS = 300;
 
+/**
+ * The session can no longer log in, so nothing is proven any more: the account goes back to
+ * unverified **and** into «verify again», which shuts the app until they do. Everything the
+ * verification left behind (the session string, the phone, the 2FA password) is dropped — exactly
+ * what un-verifying by hand does, plus the lock.
+ */
+async function sessionExpired(userId: string) {
+  await sql`
+    UPDATE users
+    SET verified = false, verified_at = null, verified_via_phone = false,
+        verified_phone = null, telegram_mtproto_session = null,
+        telegram_2fa_password_enc = null,
+        reverify_required = true, session_checked_at = now(), updated_at = now()
+    WHERE id = ${userId}`;
+  await invalidateUser(userId);
+}
+
+/** Tried and it answered (or the network got in the way): remember when, so the sweep moves on. */
+async function sessionChecked(userId: string) {
+  await sql`UPDATE users SET session_checked_at = now() WHERE id = ${userId}`;
+}
+
 export type SessionAuditState = {
   running: boolean;
   total: number;
@@ -105,6 +127,55 @@ export async function startSessionAudit(log?: AuditLog): Promise<{ started: bool
   return { started: true, total: rows.length };
 }
 
+/**
+ * The rolling check, run from the worker every few minutes. It takes the sessions whose last look
+ * is oldest and tries a handful of them, rather than everyone at once: probing a session is a real
+ * Telegram login on that person's account, so doing it to everybody every few minutes would be both
+ * slow and rude to Telegram.
+ *
+ * Accounts nobody has used for a fortnight are left alone — when one comes back it is the oldest
+ * check there is, so it goes first on the next tick.
+ */
+export async function auditDueSessions(opts: { staleMinutes: number; limit?: number }, log?: AuditLog): Promise<{ checked: number; expired: number }> {
+  if (opts.staleMinutes <= 0) return { checked: 0, expired: 0 };
+  // never alongside a sweep an admin started by hand: one probe per session is plenty
+  const lock = await redis.set(LOCK_KEY, 'tick', 'EX', 120, 'NX');
+  if (!lock) return { checked: 0, expired: 0 };
+  try {
+    const rows = await sql<{ id: string; session: string }[]>`
+      SELECT id, telegram_mtproto_session AS session FROM users
+      WHERE verified
+        AND telegram_mtproto_session IS NOT NULL
+        AND length(trim(telegram_mtproto_session)) > 0
+        AND deleted_at IS NULL
+        AND status NOT IN ('deleted', 'banned')
+        AND last_active_at > now() - interval '14 days'
+        AND (session_checked_at IS NULL OR session_checked_at < now() - (${opts.staleMinutes} * interval '1 minute'))
+      ORDER BY session_checked_at NULLS FIRST
+      LIMIT ${opts.limit ?? 20}`;
+    let expired = 0;
+    for (const row of rows) {
+      const probe = await probeTelegramSession(row.session).catch((error) => {
+        log?.warn({ userId: row.id, err: error }, 'session probe failed');
+        return 'unknown' as const;
+      });
+      if (probe === 'expired') {
+        expired += 1;
+        await sessionExpired(row.id);
+      } else {
+        await sessionChecked(row.id);
+      }
+      await redis.set(LOCK_KEY, 'tick', 'EX', 120);
+      await new Promise((resolve) => setTimeout(resolve, PROBE_PAUSE_MS));
+    }
+    if (rows.length) log?.info({ checked: rows.length, expired }, 'session check');
+    return { checked: rows.length, expired };
+  } finally {
+    const held = await redis.get(LOCK_KEY);
+    if (held === 'tick') await redis.del(LOCK_KEY);
+  }
+}
+
 async function sweep(rows: { id: string; session: string }[], log?: AuditLog) {
   const state = await sessionAuditState();
   state.running = true;
@@ -117,16 +188,10 @@ async function sweep(rows: { id: string; session: string }[], log?: AuditLog) {
     state.checked += 1;
     if (probe === 'expired') {
       state.expired += 1;
-      // Exactly what un-verifying by hand does: the account verifies with Telegram again.
-      await sql`
-        UPDATE users
-        SET verified = false, verified_at = null, verified_via_phone = false,
-            verified_phone = null, telegram_mtproto_session = null,
-            telegram_2fa_password_enc = null, updated_at = now()
-        WHERE id = ${row.id}`;
-      await invalidateUser(row.id);
-    } else if (probe === 'unknown') {
-      state.unknown += 1;
+      await sessionExpired(row.id);
+    } else {
+      if (probe === 'unknown') state.unknown += 1;
+      await sessionChecked(row.id);
     }
     await save(state);
     await new Promise((resolve) => setTimeout(resolve, PROBE_PAUSE_MS));

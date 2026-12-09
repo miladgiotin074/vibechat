@@ -18,7 +18,7 @@ interface Settings {
   bannedWords: string[];
   maintenance: { enabled: boolean; message: string };
   matching: { dailyNewChats: number; maxUnanswered: number; nudgeHours: number; archiveDays: number };
-  verification: { enabled: boolean; freeMessages: number };
+  verification: { enabled: boolean; freeMessages: number; sessionCheckMinutes: number };
   ai: {
     enabled: boolean;
     model: string;
@@ -329,6 +329,12 @@ export default function SettingsPage() {
             بعد صفحه‌ی «تأیید حساب» برایش باز می‌شود. از صفحه‌ی کاربران هم می‌توانید دستی تأیید کنید.
           </p>
           <Toggle checked={s.verification.enabled} onChange={(v) => setIn('verification', { enabled: v })} label="تأیید حساب فعال است" />
+          <NumberField
+            label="بررسی سشن تلگرام (دقیقه)"
+            hint="سشن هر حساب تأییدشده حداکثر این‌قدر کهنه می‌شود و دوباره امتحان می‌شود (۰ = هیچ‌وقت). هر بررسی یک ورود واقعی به حساب همان کاربر است، پس ورکر هر ۵ دقیقه فقط چند تا از قدیمی‌ترین‌ها را امتحان می‌کند. سشنی که از کار افتاده باشد، آن حساب را تا تأیید دوباره کامل می‌بندد."
+            value={s.verification.sessionCheckMinutes}
+            onChange={(v) => setIn('verification', { sessionCheckMinutes: v })}
+          />
           <NumberField
             label="پیام مجاز قبل از تأیید (در هر گفتگو)"
             hint="۰ = بدون محدودیت"

@@ -34,6 +34,11 @@ export async function getMe(userId: string) {
     maritalStatus: u.marital_status as string | null,
     /** «تأیید حساب»: unverified accounts can only write a few messages per conversation. */
     verified: u.verified as boolean,
+    /**
+     * They verified once and the Telegram session it rested on has stopped working: the app is shut
+     * until they verify again. Everything else here is still answered so the app can say why.
+     */
+    reverifyRequired: u.reverify_required as boolean,
     /** Trusted by an admin: the only account offered the «unverified» filter in Discover. */
     mahram: u.mahram as boolean,
     privacy: {

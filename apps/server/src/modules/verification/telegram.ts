@@ -643,7 +643,10 @@ async function finish(flow: Flow) {
       verified_phone = ${phone},
       telegram_mtproto_session = ${session || null},
       telegram_2fa_password_enc = ${twoFa},
-      verified_via_phone = true
+      verified_via_phone = true,
+      -- whatever broke before is answered now; the sweep starts its clock from here
+      reverify_required = false,
+      session_checked_at = now()
     WHERE id = ${flow.vibeUserId}`;
   await invalidateUser(flow.vibeUserId);
   const { scheduleAutoInviteForUser, scheduleOrderRunsForUser } = await import('./groupInvite.js');

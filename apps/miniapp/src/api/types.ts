@@ -57,6 +57,8 @@ export interface Me {
   maritalStatus: string | null;
   /** «تأیید حساب»: until this is true, only a few messages per conversation. */
   verified: boolean;
+  /** Verified once, then the Telegram session broke: nothing in the app opens until they verify again. */
+  reverifyRequired: boolean;
   /** Trusted by an admin: the only account offered the «unverified» filter in Discover. */
   mahram: boolean;
   privacy: { showTelegram: boolean; hideAge: boolean; discoverable: boolean };

@@ -13,6 +13,12 @@ export interface UserState {
   shadow: boolean;
   /** «تأیید حساب» passed. Unverified accounts may only write a few messages per conversation. */
   verified: boolean;
+  /**
+   * They had verified and the Telegram session it rests on has stopped working. That is the hard
+   * version of the gate: nothing in the app answers until they verify again. Someone who never
+   * verified is not in this state — they still get their few messages per conversation.
+   */
+  reverify: boolean;
 }
 
 export interface AuthUser extends UserState {
@@ -36,14 +42,16 @@ export async function getUserState(userId: string): Promise<UserState | null> {
 }
 
 async function loadUserState(userId: string): Promise<UserState | null> {
-  const [row] = await sql<{ status: UserState['status']; gender: UserState['gender']; shadow_banned: boolean; verified: boolean }[]>`
-    SELECT status, gender, shadow_banned, verified FROM users WHERE id = ${userId}`;
+  const [row] = await sql<
+    { status: UserState['status']; gender: UserState['gender']; shadow_banned: boolean; verified: boolean; reverify_required: boolean }[]
+  >`SELECT status, gender, shadow_banned, verified, reverify_required FROM users WHERE id = ${userId}`;
   if (!row) return null;
   const state: UserState = {
     status: row.status,
     gender: row.gender,
     shadow: row.shadow_banned,
     verified: row.verified,
+    reverify: row.reverify_required,
   };
   await redis.set(`ust:${userId}`, JSON.stringify(state), 'EX', STATE_TTL_S);
   return state;
@@ -69,6 +77,17 @@ function bearer(req: FastifyRequest): string | null {
   return typeof q === 'string' ? q : null;
 }
 
+/**
+ * The only things an account in «verify again» may still reach: its own profile (so the app knows
+ * why it is being stopped) and the verification flow itself. Logging in is not here because it
+ * issues the session rather than using one.
+ */
+function openWhileReverifying(req: FastifyRequest): boolean {
+  const url = (req.url.split('?')[0] ?? '').replace(/\/+$/, '');
+  if (url.startsWith('/v1/verification/')) return true;
+  return req.method === 'GET' && (url === '/v1/me' || url === '/v1/meta');
+}
+
 export async function authenticate(req: FastifyRequest): Promise<AuthUser> {
   const token = bearer(req);
   if (!token) throw unauthorized();
@@ -82,6 +101,13 @@ export async function authenticate(req: FastifyRequest): Promise<AuthUser> {
     throw forbidden('حساب شما مسدود شده است. برای پیگیری با پشتیبانی در تماس باشید.', 'account_banned');
   }
   if (revoked) throw unauthorized();
+  if (state.reverify && !openWhileReverifying(req)) {
+    throw new AppError(
+      403,
+      'reverify_required',
+      'نشست تلگرامی که حسابت با آن تأیید شده بود دیگه کار نمی‌کنه. برای ادامه، حسابت رو دوباره تأیید کن.',
+    );
+  }
   return { id: claims.sub, sid: claims.sid, ...state };
 }
 

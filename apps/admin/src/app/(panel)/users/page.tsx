@@ -20,6 +20,7 @@ interface UserRow {
   verified: boolean;
   verifiedAt: string | null;
   verifiedViaPhone: boolean;
+  reverifyRequired: boolean;
   verifiedPhone: string | null;
   hasTelegramSession: boolean;
   /** shadow-banned automatically after several reports; a moderator hasn't decided yet */
@@ -185,7 +186,9 @@ export default function UsersPage() {
                       {[u.gender ? GENDER_LABEL[u.gender] : '—', u.age ? fmtNum(u.age) : null].filter(Boolean).join('، ')}
                     </td>
                     <td className="px-4 py-3 text-muted">
-                      {u.verified ? (
+                      {u.reverifyRequired ? (
+                        <Badge tone="danger">سشن خراب — باید دوباره تأیید کند</Badge>
+                      ) : u.verified ? (
                         <div className="space-y-0.5 text-xs">
                           <div className="flex flex-wrap items-center gap-1">
                             <Badge tone="ok">تأییدشده</Badge>

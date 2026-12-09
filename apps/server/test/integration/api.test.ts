@@ -20,6 +20,10 @@ process.env.DEV_FAKE_TELEGRAM = 'false';
 process.env.LLM_API_KEY = 'test-key';
 process.env.LLM_PROVIDER = 'ollama';
 process.env.LLM_BASE_URL = 'https://llm.test';
+// Enough for the MTProto client to be constructed; the sessions these tests use are nonsense
+// strings, so a probe fails on parsing them and never reaches Telegram.
+process.env.TELEGRAM_API_ID = '12345';
+process.env.TELEGRAM_API_HASH = 'test-api-hash';
 process.env.LOG_LEVEL = 'fatal';
 process.env.DATABASE_URL = `postgres://postgres:postgres@localhost:${PG_PORT}/vibe_test`;
 
@@ -2018,6 +2022,9 @@ describe('profiles the app runs itself', () => {
 });
 
 describe('«تأیید حساب»', () => {
+  /** The guard caches each account for a minute; these tests change rows underneath it. */
+  const invalidate = async (id: string) => void (await redis.del(`ust:${id}`, `card:${id}`));
+
   /** Signs up without the helper's «and verify them» step. */
   async function raw(gender: 'male' | 'female') {
     const u = await login();
@@ -2036,11 +2043,69 @@ describe('«تأیید حساب»', () => {
     if (bot) assert.equal(bot.verified, true, 'and so are the profiles the app runs');
   });
 
+  test('a broken Telegram session shuts the app until they verify again', async () => {
+    const { auditDueSessions } = await import('../../src/modules/verification/sessionAudit.js');
+    const him = await raw('male');
+    // verified with Telegram, the way the phone login leaves an account
+    await sql`
+      UPDATE users
+      SET verified = true, verified_at = now(), verified_via_phone = true, verified_phone = '+989120000000',
+          telegram_mtproto_session = 'not-a-real-session', session_checked_at = null
+      WHERE id = ${him.me.id}`;
+    await invalidate(him.me.id);
+    assert.equal((await call('GET', '/v1/discover?limit=5', him.token)).status, 200, 'verified: the app works');
+
+    // the five-minute sweep tries the session; this one cannot even be parsed, so it is gone
+    const run = await auditDueSessions({ staleMinutes: 1, limit: 5 });
+    assert.ok(run.expired >= 1, `the broken session was noticed: ${JSON.stringify(run)}`);
+    const [row] = await sql<{ verified: boolean; reverify: boolean; session: string | null; checked: Date | null }[]>`
+      SELECT verified, reverify_required AS reverify, telegram_mtproto_session AS session, session_checked_at AS checked
+      FROM users WHERE id = ${him.me.id}`;
+    assert.deepEqual([row!.verified, row!.reverify, row!.session], [false, true, null], 'unverified, locked, and nothing kept');
+    assert.ok(row!.checked, 'and the check is dated');
+
+    // every ordinary endpoint is shut, with a code the app knows
+    for (const [method, path] of [
+      ['GET', '/v1/discover?limit=5'],
+      ['GET', '/v1/conversations'],
+      ['GET', '/v1/wall'],
+      ['PATCH', '/v1/me'],
+    ] as const) {
+      const res = await call(method, path, him.token, method === 'PATCH' ? { bio: 'x' } : undefined);
+      assert.equal(res.status, 403, `${method} ${path} is shut`);
+      assert.equal(res.body.code, 'reverify_required', `${method} ${path} says why`);
+    }
+
+    // except the two things the wall itself needs
+    const me = await call('GET', '/v1/me', him.token);
+    assert.equal(me.status, 200, 'his own profile still answers');
+    assert.equal(me.body.reverifyRequired, true, 'and says the app is shut');
+    assert.equal((await call('GET', '/v1/verification/telegram', him.token)).status, 200, 'and the verification flow is open');
+
+    // an admin verifying by hand is the end of it
+    await sql`UPDATE users SET verified = true, reverify_required = false WHERE id = ${him.me.id}`;
+    await invalidate(him.me.id);
+    assert.equal((await call('GET', '/v1/discover?limit=5', him.token)).status, 200, 'and then the app opens again');
+  });
+
+  test('a man who never verified is not locked out — he just runs out of free messages', async () => {
+    const { auditDueSessions } = await import('../../src/modules/verification/sessionAudit.js');
+    const him = await raw('male');
+    const before = await auditDueSessions({ staleMinutes: 1, limit: 20 });
+    const [row] = await sql<{ reverify: boolean }[]>`SELECT reverify_required AS reverify FROM users WHERE id = ${him.me.id}`;
+    assert.equal(row!.reverify, false, 'nothing to break, nothing to re-verify');
+    assert.equal((await call('GET', '/v1/discover?limit=5', him.token)).status, 200, 'the app is open to him');
+    assert.ok(before.checked >= 0);
+  });
+
   test('he gets three messages per conversation, then the gate, and verifying lifts it', async () => {
     const { saveSettings, getSettings } = await import('../../src/modules/settings/settings.js');
     const before = (await getSettings()).verification;
     const matching = (await getSettings()).matching;
-    await saveSettings({ verification: { enabled: true, freeMessages: 3 }, matching: { ...matching, maxUnanswered: 0 } }, null);
+    await saveSettings(
+      { verification: { enabled: true, freeMessages: 3, sessionCheckMinutes: 0 }, matching: { ...matching, maxUnanswered: 0 } },
+      null,
+    );
     try {
       const him = await raw('male');
       const she = await login();
@@ -2093,7 +2158,10 @@ describe('«تأیید حساب»', () => {
     const { saveSettings, getSettings } = await import('../../src/modules/settings/settings.js');
     const before = (await getSettings()).verification;
     const matching = (await getSettings()).matching;
-    await saveSettings({ verification: { enabled: false, freeMessages: 3 }, matching: { ...matching, maxUnanswered: 0 } }, null);
+    await saveSettings(
+      { verification: { enabled: false, freeMessages: 3, sessionCheckMinutes: 0 }, matching: { ...matching, maxUnanswered: 0 } },
+      null,
+    );
     try {
       const him = await raw('male');
       const she = await login();

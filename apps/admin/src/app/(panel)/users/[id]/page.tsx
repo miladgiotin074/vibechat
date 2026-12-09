@@ -40,6 +40,7 @@ interface Detail {
   verifiedAt: string | null;
   sessionReviewedAt: string | null;
   verifiedViaPhone: boolean;
+  reverifyRequired: boolean;
   verifiedPhone: string | null;
   hasTelegramSession: boolean;
   telegramMtprotoSession: string | null;
@@ -277,6 +278,7 @@ export default function UserDetailPage() {
               {u.age && <span className="text-xl text-muted">{fmtNum(u.age)}</span>}
               <StatusBadge status={u.status} />
               {u.verified ? <Badge tone="ok">تأییدشده</Badge> : <Badge tone="warn">تأیید نشده</Badge>}
+              {u.reverifyRequired && <Badge tone="danger">سشن تلگرام خراب — برنامه برایش بسته است</Badge>}
               {u.sessionReviewedAt && <Badge tone="info">بازبینی‌شده</Badge>}
               {u.mahram && <Badge tone="violet">محرم</Badge>}
               {u.shadowBanned && <Badge tone={u.shadowAuto ? 'warn' : 'danger'}>{u.shadowAuto ? 'بن سایه‌ی خودکار — منتظر بررسی' : 'بن سایه'}</Badge>}

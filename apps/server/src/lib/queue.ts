@@ -41,6 +41,8 @@ export type JobData =
   | { name: 'ai-tick' }
   /** Every 20 minutes: look for conversations a profile might come back to, or someone to write to. */
   | { name: 'ai-sweep' }
+  /** Every 5 minutes: try the Telegram sessions «تأیید حساب» rests on, oldest check first. */
+  | { name: 'session-check' }
   /** MTProto: invite mutual contacts into a group for one stored session (one run row). */
   | { name: 'tg-group-invite'; runId: string }
   /** Pick up invite runs whose worker died mid-batch. */

@@ -63,6 +63,13 @@ export const SettingsSchema = z.object({
     enabled: z.boolean(),
     /** Messages he may send in one conversation before the gate comes down (0 = no gate). */
     freeMessages: z.number().int().min(0).max(100),
+    /**
+     * How often a verified account's Telegram session is tried again, in minutes (0 = never).
+     * The worker looks every five minutes and takes the handful whose last check is oldest, so this
+     * is «how stale a check may get», not how often everyone is probed at once — each probe is a
+     * real login on that person's account.
+     */
+    sessionCheckMinutes: z.number().int().min(0).max(24 * 60),
   }),
   /** Profiles the app runs itself, answered by a model through an OpenAI-compatible gateway. */
   ai: z.object({
@@ -161,7 +168,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     autoHideReports: 3,
     telegram: { enabled: false, chatId: '', link: '' },
   },
-  verification: { enabled: true, freeMessages: 3 },
+  verification: { enabled: true, freeMessages: 3, sessionCheckMinutes: 30 },
   ai: {
     enabled: true,
     model: 'gpt-oss:120b',

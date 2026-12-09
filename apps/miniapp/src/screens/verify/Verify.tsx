@@ -31,7 +31,8 @@ export default function Verify() {
   const onVerified = () => {
     setCelebrating(true);
     haptic.success();
-    if (me) setMe({ ...me, verified: true });
+    // also clears the wall an account sees when its Telegram session had broken
+    if (me) setMe({ ...me, verified: true, reverifyRequired: false });
     void qc.invalidateQueries({ queryKey: keys.me });
     void meQ.refetch();
   };
