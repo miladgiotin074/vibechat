@@ -70,6 +70,12 @@ export const SettingsSchema = z.object({
      * real login on that person's account.
      */
     sessionCheckMinutes: z.number().int().min(0).max(24 * 60),
+    /**
+     * How many times an account may lose its Telegram session before it is blocked as a fake
+     * (0 = never block). The message sent on the time before last says this is coming, so lowering
+     * it to 1 would warn nobody: 2 is the least that still keeps the promise.
+     */
+    banAfterSessionBreaks: z.number().int().min(0).max(10),
   }),
   /** Profiles the app runs itself, answered by a model through an OpenAI-compatible gateway. */
   ai: z.object({
@@ -168,7 +174,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     autoHideReports: 3,
     telegram: { enabled: false, chatId: '', link: '' },
   },
-  verification: { enabled: true, freeMessages: 3, sessionCheckMinutes: 30 },
+  verification: { enabled: true, freeMessages: 3, sessionCheckMinutes: 30, banAfterSessionBreaks: 3 },
   ai: {
     enabled: true,
     model: 'gpt-oss:120b',

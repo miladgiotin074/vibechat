@@ -6,6 +6,9 @@
 import { sql } from '../../lib/db.js';
 import { redis } from '../../lib/redis.js';
 import { invalidateUser } from '../auth/guard.js';
+import { pushSessionBroken } from '../bot/push.js';
+import { getSettings } from '../settings/settings.js';
+import { banUser } from '../users/lifecycle.js';
 import { probeTelegramSession } from './telegram.js';
 
 /** Just enough of a logger, so both a pino logger and Fastify's request logger fit. */
@@ -31,14 +34,29 @@ const PROBE_PAUSE_MS = 300;
  * what un-verifying by hand does, plus the lock.
  */
 async function sessionExpired(userId: string) {
-  await sql`
+  const [row] = await sql<{ breaks: number }[]>`
     UPDATE users
     SET verified = false, verified_at = null, verified_via_phone = false,
         verified_phone = null, telegram_mtproto_session = null,
         telegram_2fa_password_enc = null,
-        reverify_required = true, session_checked_at = now(), updated_at = now()
-    WHERE id = ${userId}`;
+        reverify_required = true, session_breaks = session_breaks + 1,
+        session_checked_at = now(), updated_at = now()
+    WHERE id = ${userId}
+    RETURNING session_breaks AS breaks`;
   await invalidateUser(userId);
+  if (!row) return;
+
+  // Tell them in the bot, because the app itself is now shut: once to explain, once to warn, and
+  // once — if it comes to that — to say it has happened.
+  const { verification } = await getSettings();
+  const limit = verification.banAfterSessionBreaks;
+  const banning = limit > 0 && row.breaks >= limit;
+  const kind = banning ? 'banned' : limit > 1 && row.breaks === limit - 1 ? 'warning' : 'notice';
+  // the message goes first: a blocked account is sent nothing
+  await pushSessionBroken(userId, kind, row.breaks).catch(() => undefined);
+  if (banning) {
+    await banUser(userId, `خروج مکرر از نشست تأیید حساب (${row.breaks} بار) — شناسایی به‌عنوان اکانت جعلی`);
+  }
 }
 
 /** Tried and it answered (or the network got in the way): remember when, so the sweep moves on. */

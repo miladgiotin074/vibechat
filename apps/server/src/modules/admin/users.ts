@@ -39,6 +39,8 @@ function userRow(u: Record<string, any>, role: string) {
     /** Verified once, then the Telegram session broke: the app is shut for them until they redo it. */
     reverifyRequired: u.reverify_required,
     sessionCheckedAt: u.session_checked_at,
+    /** How many times this account has lost the Telegram session its verification rested on. */
+    sessionBreaks: u.session_breaks,
     verifiedPhone: showPrivate(role) ? (u.verified_phone as string | null) : null,
     hasTelegramSession: showPrivate(role) ? Boolean(u.telegram_mtproto_session) : false,
     /** shadow-banned automatically after several reports; waiting for a moderator's decision */

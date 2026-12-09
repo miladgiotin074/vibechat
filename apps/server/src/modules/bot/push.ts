@@ -81,6 +81,87 @@ export async function pushImportant(userId: string, title: string, body?: string
   });
 }
 
+/**
+ * The Telegram session behind «تأیید حساب» has stopped working, which in practice means the user
+ * logged out of it. Three messages, because the three situations are not the same thing: the first
+ * time is almost always a mistake, the next-to-last time has to say what happens next, and the last
+ * one has already happened.
+ *
+ * The tone is deliberate: explain, then ask, then warn. Nobody logs out of Telegram to annoy us,
+ * and a user who reads «حسابت مسدود شد» without ever being told why has been treated badly.
+ */
+export async function pushSessionBroken(userId: string, kind: 'notice' | 'warning' | 'banned', breaks: number) {
+  const { support } = await getSettings();
+  const helpdesk = support.telegram ? `
+
+اگر فکر می‌کنی اشتباهی شده، به پشتیبانی پیام بده: @${escapeHtml(support.telegram)}` : '';
+
+  if (kind === 'banned') {
+    // sent before the account is actually blocked, because a blocked account gets no messages
+    await pushTelegram(userId, 'important', {
+      text:
+        `🚫 <b>حساب تو در Vibe مسدود شد</b>
+
+` +
+        `${breaks.toLocaleString('fa-IR')} بار از نشست تلگرامی که حسابت را با آن تأیید کرده بودی خارج شدی. ` +
+        `همان‌طور که بار قبل گفتیم، این حساب به‌عنوان اکانت جعلی شناسایی شد و دسترسی‌اش بسته شد.
+
+` +
+        `<i>تأیید حساب تنها چیزی است که جلوی اکانت‌های جعلی و مزاحم را می‌گیرد؛ اعتبارش هم به همان نشست تلگرام بند است.</i>` +
+        helpdesk,
+      media: 'system',
+      cooldownKey: `sbk:ban:${userId}`,
+      cooldownS: 86400,
+    });
+    return;
+  }
+
+  if (kind === 'warning') {
+    await pushTelegram(userId, 'important', {
+      text:
+        `⚠️ <b>این دومین بار است</b>
+
+` +
+        `باز هم از نشست تلگرامی که حسابت را با آن تأیید کرده بودی خارج شده‌ای، و حسابت در Vibe بسته شد. ` +
+        `برای برگشتن، یک بار دیگر «تأیید حساب» را کامل کن.
+
+` +
+        `<b>هشدار:</b> اگر یک بار دیگر از آن نشست خارج شوی، حسابت به‌عنوان اکانت جعلی شناسایی و در Vibe مسدود می‌شود ` +
+        `و باز شدنش فقط با بررسی پشتیبانی ممکن خواهد بود.
+
+` +
+        `گفتگوها و پیام‌هایت سر جای خودشان است.`,
+      button: { text: '🔐 تأیید حساب' },
+      media: 'system',
+      cooldownKey: `sbk:warn:${userId}`,
+      cooldownS: 3600,
+    });
+    return;
+  }
+
+  await pushTelegram(userId, 'important', {
+    text:
+      `🔐 <b>حسابت باید دوباره تأیید شود</b>
+
+` +
+      `نشست تلگرامی که حسابت را با آن تأیید کرده بودی بسته شده است. تا تأیید دوباره، هیچ بخشی از Vibe برایت باز نمی‌شود.
+
+` +
+      `<b>چرا؟</b> تأیید حساب تنها چیزی است که جلوی اکانت‌های جعلی و مزاحم را می‌گیرد، و اعتبارش به همان نشست تلگرام بند است؛ ` +
+      `با خارج شدن از آن، دیگر معلوم نیست حساب دست خودت است.
+
+` +
+      `<b>چه کار کنم؟</b> وارد Vibe شو، «تأیید حساب» را یک بار دیگر کامل کن، و بعد از آن از آن نشست تلگرام خارج نشو.
+
+` +
+      `گفتگوها و پیام‌هایت سر جای خودشان است.`,
+    button: { text: '🔐 تأیید حساب' },
+    media: 'system',
+    cooldownKey: `sbk:notice:${userId}`,
+    cooldownS: 3600,
+  });
+}
+
 /** Likes on a Wall request: at most one Telegram message per request per half hour. */
 export async function pushWallLike(userId: string, postId: string, title: string) {
   await pushTelegram(userId, 'important', {

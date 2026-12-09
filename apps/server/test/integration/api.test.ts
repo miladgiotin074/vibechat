@@ -2088,6 +2088,54 @@ describe('«تأیید حساب»', () => {
     assert.equal((await call('GET', '/v1/discover?limit=5', him.token)).status, 200, 'and then the app opens again');
   });
 
+  test('the bot explains the first time, warns the second, and the third is a block', async () => {
+    const { auditDueSessions } = await import('../../src/modules/verification/sessionAudit.js');
+    const him = await raw('male');
+    /** Verified with Telegram, with a session string that cannot survive a probe. */
+    const verifyWithTelegram = async () => {
+      await sql`
+        UPDATE users
+        SET verified = true, verified_at = now(), verified_via_phone = true, can_dm = true,
+            telegram_mtproto_session = 'not-a-real-session', reverify_required = false, session_checked_at = null
+        WHERE id = ${him.me.id}`;
+      await invalidate(him.me.id);
+    };
+    const mine = () => botMessages.filter((m) => m.userId === him.me.id).map((m) => m.text);
+
+    // first time: an explanation, and nothing worse
+    botMessages.length = 0;
+    await verifyWithTelegram();
+    await auditDueSessions({ staleMinutes: 1, limit: 5 });
+    assert.equal(mine().length, 1, 'the bot said something');
+    assert.match(mine()[0]!, /باید دوباره تأیید شود/);
+    assert.match(mine()[0]!, /اکانت‌های جعلی/, 'and says why verification exists');
+    assert.doesNotMatch(mine()[0]!, /مسدود/, 'the first time is not a threat');
+
+    // second time: the warning that says what happens next
+    botMessages.length = 0;
+    await verifyWithTelegram();
+    await auditDueSessions({ staleMinutes: 1, limit: 5 });
+    assert.equal(mine().length, 1);
+    assert.match(mine()[0]!, /دومین بار/);
+    assert.match(mine()[0]!, /مسدود می‌شود/, 'and warns about the next one');
+    const [two] = await sql<{ breaks: number; status: string }[]>`
+      SELECT session_breaks AS breaks, status FROM users WHERE id = ${him.me.id}`;
+    assert.deepEqual([two!.breaks, two!.status], [2, 'active'], 'still an account, with two strikes');
+
+    // third time: the promise is kept
+    botMessages.length = 0;
+    await verifyWithTelegram();
+    await auditDueSessions({ staleMinutes: 1, limit: 5 });
+    assert.equal(mine().length, 1);
+    assert.match(mine()[0]!, /مسدود شد/, 'told, before being blocked');
+    const [three] = await sql<{ breaks: number; status: string; reason: string | null }[]>`
+      SELECT session_breaks AS breaks, status, ban_reason AS reason FROM users WHERE id = ${him.me.id}`;
+    assert.equal(three!.breaks, 3);
+    assert.equal(three!.status, 'banned');
+    assert.match(three!.reason ?? '', /اکانت جعلی/, 'and the panel can see why');
+    assert.equal((await call('GET', '/v1/me', him.token)).status, 403, 'his session is gone with the account');
+  });
+
   test('a man who never verified is not locked out — he just runs out of free messages', async () => {
     const { auditDueSessions } = await import('../../src/modules/verification/sessionAudit.js');
     const him = await raw('male');
@@ -2103,7 +2151,7 @@ describe('«تأیید حساب»', () => {
     const before = (await getSettings()).verification;
     const matching = (await getSettings()).matching;
     await saveSettings(
-      { verification: { enabled: true, freeMessages: 3, sessionCheckMinutes: 0 }, matching: { ...matching, maxUnanswered: 0 } },
+      { verification: { enabled: true, freeMessages: 3, sessionCheckMinutes: 0, banAfterSessionBreaks: 3 }, matching: { ...matching, maxUnanswered: 0 } },
       null,
     );
     try {
@@ -2159,7 +2207,7 @@ describe('«تأیید حساب»', () => {
     const before = (await getSettings()).verification;
     const matching = (await getSettings()).matching;
     await saveSettings(
-      { verification: { enabled: false, freeMessages: 3, sessionCheckMinutes: 0 }, matching: { ...matching, maxUnanswered: 0 } },
+      { verification: { enabled: false, freeMessages: 3, sessionCheckMinutes: 0, banAfterSessionBreaks: 3 }, matching: { ...matching, maxUnanswered: 0 } },
       null,
     );
     try {
