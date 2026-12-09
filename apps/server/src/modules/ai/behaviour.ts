@@ -117,7 +117,9 @@ export function shouldIgnore(opts: {
 }): boolean {
   if (opts.firstMessage || opts.ignoredInARow > 0) return false;
   const rand = opts.rand ?? Math.random;
-  const p = opts.fading ? 0.5 : opts.interest >= 60 ? 0 : opts.interest >= 40 ? 0.15 : 0.35;
+  // Letting the odd message go is human; letting a third of them go is being absent, which is what
+  // these profiles looked like.
+  const p = opts.fading ? 0.25 : opts.interest >= 55 ? 0 : opts.interest >= 35 ? 0.06 : 0.15;
   return rand() < p;
 }
 
@@ -135,11 +137,12 @@ export function scoreMessage(
   if (/[؟?]/.test(body)) delta += 4;
   if (opts.likes?.some((like) => like.length > 2 && body.includes(like))) delta += 4;
   if (body.length > 25) delta += 3;
-  // «سلام» again, and nothing else
-  if (body.length < 8 && !/[؟?]/.test(body)) delta -= 6;
+  // «سلام» again, and nothing else. Small: a short message is how people chat, not an insult, and
+  // taking six points off each one emptied her interest in five messages.
+  if (body.length < 8 && !/[؟?]/.test(body)) delta -= 2;
   if (opts.asksForContact) delta -= 15;
   if (opts.rude) delta -= 25;
-  delta -= Math.min(10, Math.max(0, Math.round(opts.silentDays ?? 0)));
+  delta -= Math.min(6, Math.max(0, Math.round((opts.silentDays ?? 0) / 2)));
   return delta;
 }
 
@@ -153,9 +156,9 @@ export const ASKS_FOR_CONTACT = /شمار[هت]|شماره‌?ات|آیدی|آی
  */
 export function nextState(interest: number, ignoredInARow: number, current: ThreadState): ThreadState {
   if (current === 'blocked' || current === 'done') return current;
-  if (interest < 10 || ignoredInARow >= 4) return 'done';
-  if (interest < 25) return 'fading';
-  return interest >= 35 ? 'active' : current === 'fading' ? 'fading' : 'active';
+  if (interest <= 0 || ignoredInARow >= 5) return 'done';
+  if (interest < 15) return 'fading';
+  return interest >= 25 ? 'active' : current === 'fading' ? 'fading' : 'active';
 }
 
 export const clampInterest = (n: number) => Math.max(0, Math.min(100, Math.round(n)));

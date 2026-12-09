@@ -84,7 +84,21 @@ function stage(she: boolean, replies: number, mode: 'reply' | 'followup' | 'open
  * Two short exchanges in her own register. Instructions about length are ignored by small models far
  * more often than an example is; this is the part of the prompt that actually sets the tone.
  */
-function examples(style: Style, replies: number): string {
+function examples(style: Style, replies: number, voice: string[] = []): string {
+  // Real messages from the app's own users beat anything written here: this is the register, with
+  // its half-finished sentences and its own words, rather than a guess at it.
+  if (voice.length >= 6) {
+    // Shown the way *she* writes, or the samples would argue with her own style rules and have her
+    // answer rewritten for following them.
+    const own = voice.map((line) => {
+      let text = line;
+      if (style.emoji === 0) text = text.replace(/[\p{Extended_Pictographic}️]/gu, '').trim();
+      if (style.punctuation === 0) text = text.replace(/[.،,؛…!]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+      return text;
+    });
+    return `این‌ها پیام‌های واقعی دخترهای همین اپ است. دقیقاً به همین لحن و با همین اندازه بنویس — جمله‌ها را کپی نکن، فقط طرز حرف زدن را از این‌ها بگیر:
+${own.map((line) => `- ${line}`).join('\n')}`;
+  }
   const terse = style.words[1] <= 9;
   const warm = style.emoji === 2;
   const opening = terse
@@ -101,7 +115,15 @@ ${shown.join('\n')}`;
 }
 
 /** The whole system prompt for one turn. */
-export function systemPrompt(input: { me: Who; style: Style; peer: Peer | null; replies: number; mode?: 'reply' | 'followup' | 'open' }): string {
+export function systemPrompt(input: {
+  me: Who;
+  style: Style;
+  peer: Peer | null;
+  replies: number;
+  mode?: 'reply' | 'followup' | 'open';
+  /** Real lines from the app's own users, from ai/voice.ts. */
+  voice?: string[];
+}): string {
   const { me, style, peer, replies } = input;
   const age = ageFrom(me.birthdate);
   const she = me.gender === 'female';
@@ -141,7 +163,7 @@ export function systemPrompt(input: { me: Who; style: Style; peer: Peer | null; 
     LANGUAGE,
     `طرز نوشتن خودت:\n- ${describeStyle(style)}`,
     ALWAYS,
-    examples(style, replies),
+    examples(style, replies, input.voice ?? []),
   ].join('\n\n');
 }
 

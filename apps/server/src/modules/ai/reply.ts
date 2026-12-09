@@ -52,6 +52,7 @@ import { NUDGE_ASK, OPEN_ASK, replyTokens, retryNote, SUMMARY_ASK, systemPrompt 
 import { asleepAt, nextWake, normalizeSchedule, type Schedule } from './schedule.js';
 import { type AiBotRow } from './service.js';
 import { ok, repair, splitMessages, unwrap, verify } from './validate.js';
+import { voiceSamples } from './voice.js';
 
 /** The hours this profile keeps: her own if she has them, otherwise spread around the settings. */
 export async function scheduleFor(bot: { user_id: string; schedule?: Partial<Schedule> | null }): Promise<Schedule> {
@@ -533,6 +534,8 @@ async function compose(opts: {
 }): Promise<Composed> {
   const started = Date.now();
   const prompt = systemPrompt({
+    // real lines from the app's own users, which is what stops the model writing like a model
+    voice: await voiceSamples(),
     me: {
       ...opts.bot,
       traits: normalizeTraits(opts.bot.traits),

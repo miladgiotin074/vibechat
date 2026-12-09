@@ -417,6 +417,8 @@ function LogModal({ bot, onClose }: { bot: Bot | null; onClose: () => void }) {
         </div>
       )}
 
+      <VoiceSamples />
+
       <h3 className="mb-2 mt-5 text-sm font-semibold">آخرین درخواست‌ها به مدل</h3>
       {!turns.data ? (
         <Spinner />
@@ -438,6 +440,57 @@ function LogModal({ bot, onClose }: { bot: Bot | null; onClose: () => void }) {
         </div>
       )}
     </Modal>
+  );
+}
+
+/**
+ * The real lines these profiles copy their register from. Shown because it is the first place to
+ * look when they start sounding wrong: the samples come from the app's own women, so if the app's
+ * tone changes, theirs does too.
+ */
+function VoiceSamples() {
+  const { data, mutate } = useApi<{ items: string[] }>('admin/v1/ai/voice');
+  const [busy, setBusy] = useState(false);
+  return (
+    <div className="mt-5">
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold">لحنی که از کاربران واقعی یاد گرفته‌اند</h3>
+        <Button
+          size="sm"
+          variant="soft"
+          loading={busy}
+          onClick={async () => {
+            setBusy(true);
+            try {
+              await mutate(await api.post<{ items: string[] }>('admin/v1/ai/voice/refresh', {}), { revalidate: false });
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          نمونه‌گیری تازه
+        </Button>
+      </div>
+      {!data ? (
+        <Spinner />
+      ) : !data.items.length ? (
+        <p className="rounded-xl bg-surface-2 px-4 py-3 text-xs leading-6 text-muted">
+          هنوز پیام کافی از کاربران خانم نیست؛ تا آن موقع از نمونه‌های پیش‌فرض خودِ کد استفاده می‌شود.
+        </p>
+      ) : (
+        <div className="flex flex-wrap gap-2 rounded-xl border border-line p-3">
+          {data.items.map((line, i) => (
+            <span key={i} className="rounded-2xl bg-surface-2 px-3 py-1.5 text-[13px] leading-6">
+              {line}
+            </span>
+          ))}
+        </div>
+      )}
+      <p className="mt-2 text-xs leading-6 text-faint">
+        پیام‌های کوتاه و بی‌نام‌ونشانِ کاربران خانم (بدون عدد، آیدی، لینک و حرف لاتین)، هر ساعت یک بار نمونه‌گیری می‌شود و فقط به‌عنوان نمونهٔ لحن به مدل داده
+        می‌شود.
+      </p>
+    </div>
   );
 }
 

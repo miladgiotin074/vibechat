@@ -68,16 +68,19 @@ function weighted(r: () => number, w: readonly [number, number, number]): 0 | 1 
 
 export function styleFor(seed: number): Style {
   const r = prng(seed || 1);
-  const emoji = weighted(r, [55, 33, 12]);
+  // Most people on this app write a few words with the odd emoji and some punctuation. The old
+  // weights made «no emoji at all, almost no punctuation» the common case, and that reads clipped —
+  // and had the model rewritten on nearly every turn for breaking a rule nobody really follows.
+  const emoji = weighted(r, [28, 47, 25]);
   const lengths: [number, number][] = [
-    [2, 6],
-    [3, 9],
-    [4, 14],
-    [6, 20],
+    [3, 8],
+    [4, 11],
+    [5, 16],
+    [7, 22],
   ];
   return {
     emoji,
-    punctuation: weighted(r, [55, 35, 10]),
+    punctuation: weighted(r, [22, 52, 26]),
     words: pick(r, lengths),
     twoParts: 0.06 + r() * 0.24,
     // whoever never writes an emoji does not laugh in emoji either

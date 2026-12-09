@@ -1684,9 +1684,11 @@ describe('profiles the app runs itself', () => {
 
     // and where the conversation stands
     assert.equal(nextState(60, 0, 'active'), 'active');
-    assert.equal(nextState(20, 0, 'active'), 'fading');
-    assert.equal(nextState(5, 0, 'fading'), 'done');
-    assert.equal(nextState(80, 4, 'active'), 'done', 'four unanswered in a row and she has left');
+    assert.equal(nextState(10, 0, 'active'), 'fading', 'nearly out of interest');
+    assert.equal(nextState(20, 0, 'fading'), 'fading', 'and it takes a real recovery to come back');
+    assert.equal(nextState(30, 0, 'fading'), 'active');
+    assert.equal(nextState(0, 0, 'fading'), 'done');
+    assert.equal(nextState(80, 5, 'active'), 'done', 'five unanswered in a row and she has left');
     assert.equal(nextState(80, 0, 'blocked'), 'blocked', 'a closed conversation stays closed');
   });
 
@@ -1945,6 +1947,59 @@ describe('profiles the app runs itself', () => {
     assert.match(tried!.prompt, /ساکن اصفهان/, 'the prompt comes back too, which is what an admin needs to see');
     const posted = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM messages WHERE sender_id = ${botId}`;
     assert.equal(posted[0]!.n, 0, 'and nothing was sent to anybody');
+  });
+
+  test('they learn the register from real users here, not from a guess at it', async () => {
+    const adminId = await admin();
+    const { createBot } = await import('../../src/modules/ai/service.js');
+    const { replyTurn } = await import('../../src/modules/ai/reply.js');
+    const { forgetVoiceSamples, voiceSamples } = await import('../../src/modules/ai/voice.js');
+
+    // real women, writing the way people actually write here
+    const said = [
+      'خوبی؟ منم تازه بیدار شدم',
+      'وای چه باحال، منم عاشق کوهم',
+      'نه بابا کجا بودی تو',
+      'امروز سر کار بودم خسته‌ام',
+      'اره دقیقا منم همین حس رو دارم',
+      'چه عکس قشنگی گرفتی',
+      'شب بخیر فردا حرف میزنیم',
+      // these must never become samples
+      'شمارم ۰۹۱۲۳۴۵۶۷۸۹',
+      'به اینستام پیام بده @someone',
+    ];
+    const man = await login();
+    await onboard(man.token, 'male', 30);
+    for (const text of said) {
+      const her = await login();
+      await onboard(her.token, 'female', 26);
+      const matchId = (await call('POST', '/v1/discover/chat', her.token, { targetId: man.me.id, text: 'سلام' })).body.matchId as string;
+      await call('POST', `/v1/conversations/${matchId}/messages`, her.token, { text, clientId: 'v' + Math.random().toString(36).slice(2, 12) });
+    }
+
+    await forgetVoiceSamples();
+    const lines = await voiceSamples(14);
+    assert.ok(lines.length >= 6, `enough to be worth showing: ${lines.length}`);
+    assert.ok(lines.includes('خوبی؟ منم تازه بیدار شدم'), `a real line is in there: ${JSON.stringify(lines)}`);
+    assert.ok(
+      !lines.some((l) => /\d|[۰-۹]|@/.test(l)),
+      `nothing that could point at anybody: ${JSON.stringify(lines)}`,
+    );
+
+    // and that is what the model is shown
+    const botId = await createBot({ name: 'رویا', gender: 'female', age: 26 }, adminId);
+    const him = await login();
+    await onboard(him.token, 'male', 28);
+    const matchId = (await call('POST', '/v1/discover/chat', him.token, { targetId: botId, text: 'سلام رویا' })).body.matchId as string;
+    const fake = fakeLlm('سلام');
+    try {
+      await replyTurn(matchId, botId, him.me.id);
+    } finally {
+      fake.restore();
+    }
+    const prompt = fake.seen[0]!.body.messages[0].content as string;
+    assert.match(prompt, /پیام‌های واقعی/, 'the prompt says where these came from');
+    assert.match(prompt, /تازه بیدار شدم/, 'and carries them');
   });
 
   test('a name prefix, quotes and a stage direction are stripped off the answer', async () => {

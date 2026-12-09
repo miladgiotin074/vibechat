@@ -13,6 +13,7 @@ import { normalizeSchedule } from './schedule.js';
 import { usage } from './budget.js';
 import { setState, threadsOf, turnsOf } from './memory.js';
 import { dryRun, styleOf } from './reply.js';
+import { forgetVoiceSamples, voiceSamples } from './voice.js';
 import { createBot, deleteBot, getBot, listBots, testModel, updateBot } from './service.js';
 
 /**
@@ -216,6 +217,17 @@ export async function aiRoutes(app: FastifyInstance) {
       req.body,
     );
     return inventCharacter(b);
+  });
+
+  /**
+   * The real lines these profiles learn their register from, and a way to take a fresh sample.
+   * Worth showing: if they start sounding odd, this is usually where to look first.
+   */
+  app.get('/admin/v1/ai/voice', { preHandler: allow() }, async () => ({ items: await voiceSamples(20) }));
+
+  app.post('/admin/v1/ai/voice/refresh', { preHandler: allow() }, async () => {
+    await forgetVoiceSamples();
+    return { items: await voiceSamples(20) };
   });
 
   /** Her conversations: how each is going, and what she owes it. */
