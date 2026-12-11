@@ -70,6 +70,8 @@ const botMessages: { userId: string; chatId: string; text: string }[] = [];
 const botUnpins: { chatId: string; messageId: number; delayMs: number }[] = [];
 const wallJobs: { name: string; postId: string }[] = [];
 const jobs: { name: string; matchId?: string; botId?: string; toId?: string; delayMs?: number }[] = [];
+/** Each time the group-invite driver was asked to take the next account. */
+const inviteDrives: number[] = [];
 /** AI turns the ticker handed out. */
 const aiTurns: { matchId: string; botId: string; reason: string }[] = [];
 mock.module('../../src/lib/queue.js', {
@@ -84,9 +86,9 @@ mock.module('../../src/lib/queue.js', {
     enqueueBotMessage: async (m: { userId: string; chatId: string; text: string }) => void botMessages.push(m),
     enqueueBotMessages: async (ms: { userId: string; chatId: string; text: string }[]) => void botMessages.push(...ms),
     enqueueBotUnpin: async (j: { chatId: string; messageId: number }, delayMs: number) => void botUnpins.push({ ...j, delayMs }),
-    enqueueGroupInvite: async () => {},
-    enqueueGroupInvites: async () => {},
     enqueueMutualBroadcast: async () => {},
+    INVITE_DRIVE_QUEUE_NAME: 'tg-invite-drive',
+    enqueueInviteDrive: async () => void inviteDrives.push(Date.now()),
     AI_QUEUE_NAME: 'ai',
     enqueueAiTurn: async (job: { matchId: string; botId: string; reason: string }) => void aiTurns.push(job),
   },
@@ -2304,6 +2306,78 @@ describe('«تأیید حساب»', () => {
     } finally {
       await saveSettings({ verification: before, matching }, null);
     }
+  });
+});
+
+describe('inviting contacts into a group', () => {
+  /** An active order plus a queued run per account, as the panel's «در صف بگذار» leaves them. */
+  async function order(opts: { auto?: boolean; accounts: string[] }) {
+    const { uuidv7 } = await import('../../src/lib/ids.js');
+    const id = uuidv7();
+    await sql`
+      INSERT INTO tg_group_orders (id, title, group_target, status, delay_ms, batch_size, auto_on_login, created_by)
+      VALUES (${id}, ${'تست'}, ${'@group'}, 'active', 500, 5, ${opts.auto ?? false}, null)`;
+    for (const userId of opts.accounts) {
+      await sql`
+        INSERT INTO tg_group_order_runs (id, order_id, user_id, status)
+        VALUES (${uuidv7()}, ${id}, ${userId}, 'queued')`;
+    }
+    return id;
+  }
+
+  const statuses = async (orderId: string) =>
+    (
+      await sql<{ status: string }[]>`
+        SELECT status FROM tg_group_order_runs WHERE order_id = ${orderId} ORDER BY created_at`
+    ).map((r) => r.status);
+
+  test('the driver takes every account in turn, and only one driver ever runs', async () => {
+    const { driveGroupInvites } = await import('../../src/modules/verification/groupInvite.js');
+    const accounts: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const u = await login();
+      await onboard(u.token, 'male', 30);
+      accounts.push(u.me.id);
+    }
+    const orderId = await order({ accounts });
+    assert.deepEqual(await statuses(orderId), ['queued', 'queued', 'queued']);
+
+    // none of them has a Telegram session, so every turn ends immediately — what matters is that
+    // one call works through all three rather than leaving two behind
+    const turns = await driveGroupInvites();
+    assert.equal(turns, 3, 'three turns, one after another');
+    assert.deepEqual(await statuses(orderId), ['skipped', 'skipped', 'skipped']);
+    const [run] = await sql<{ error: string | null }[]>`
+      SELECT error FROM tg_group_order_runs WHERE order_id = ${orderId} LIMIT 1`;
+    assert.match(run!.error ?? '', /نشست تلگرام ندارد/, 'and each says why its turn was short');
+
+    // a second driver while one holds the floor does nothing at all
+    const again = await order({ accounts });
+    const [a, b] = await Promise.all([driveGroupInvites(), driveGroupInvites()]);
+    assert.deepEqual([a + b, Math.min(a, b)], [3, 0], 'one of the two did all the work, the other none');
+    assert.deepEqual(await statuses(again), ['skipped', 'skipped', 'skipped']);
+  });
+
+  test('the after-login invite goes before a manual order, and leaves the group when it is done', async () => {
+    const { driveGroupInvites } = await import('../../src/modules/verification/groupInvite.js');
+    const slow = await login();
+    await onboard(slow.token, 'male', 29);
+    const quick = await login();
+    await onboard(quick.token, 'male', 31);
+
+    const manual = await order({ accounts: [slow.me.id] });
+    const auto = await order({ auto: true, accounts: [quick.me.id] });
+    const [autoOrder] = await sql<{ leave: boolean }[]>`SELECT leave_after AS leave FROM tg_group_orders WHERE id = ${auto}`;
+    assert.equal(autoOrder!.leave, true, 'the after-login invite joins, adds, and gets out again');
+
+    const started: string[] = [];
+    // the order the driver picks them up in is visible in started_at
+    await driveGroupInvites();
+    const rows = await sql<{ order_id: string; started: Date }[]>`
+      SELECT order_id, started_at AS started FROM tg_group_order_runs
+      WHERE order_id IN (${manual}, ${auto}) ORDER BY started_at`;
+    started.push(...rows.map((r) => r.order_id));
+    assert.deepEqual(started, [auto, manual], 'a fresh login does not wait behind a long manual order');
   });
 });
 

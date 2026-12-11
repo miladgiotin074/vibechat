@@ -94,9 +94,9 @@ mock.module('../src/lib/queue.js', {
     WALL_QUEUE_NAME: 'wall',
     AI_QUEUE_NAME: 'ai',
     INVITE_QUEUE_NAME: 'tg-invite',
+    INVITE_DRIVE_QUEUE_NAME: 'tg-invite-drive',
     // MTProto needs real stored sessions, which a local stack does not have
-    enqueueGroupInvite: async () => void console.warn('[tg] group invites do not run in the local stack'),
-    enqueueGroupInvites: async () => void console.warn('[tg] group invites do not run in the local stack'),
+    enqueueInviteDrive: async () => void console.warn('[tg] group invites do not run in the local stack'),
     enqueueMutualBroadcast: async () => void console.warn('[tg] broadcasts do not run in the local stack'),
     closeQueue: async () => {},
     // an AI turn the ticker (or an opener sweep) handed out: run it here when it comes due

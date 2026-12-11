@@ -18,6 +18,7 @@ import { closeDb, waitForDatabase } from './lib/db.js';
 import {
   AI_QUEUE_NAME,
   type AiJob,
+  INVITE_DRIVE_QUEUE_NAME,
   BOT_QUEUE_NAME,
   type BotMessage,
   type BotUnpin,
@@ -36,7 +37,7 @@ import { matchCare } from './modules/chat/jobs.js';
 import { trustSweep } from './modules/safety/service.js';
 import { expirePosts } from './modules/wall/service.js';
 import { publishToGroup, syncGroupMessage } from './modules/wall/telegram.js';
-import { processGroupInviteRun, requeueStaleInviteRuns } from './modules/verification/groupInvite.js';
+import { driveGroupInvites, requeueStaleInviteRuns } from './modules/verification/groupInvite.js';
 import { auditDueSessions } from './modules/verification/sessionAudit.js';
 import { getSettings } from './modules/settings/settings.js';
 import { processMutualBroadcast, requeueStaleBroadcasts } from './modules/verification/mutualBroadcast.js';
@@ -83,8 +84,6 @@ async function handle(job: Job<JobData | Scheduled>) {
       return matchCare(log);
     case 'trust-sweep':
       return trustSweep();
-    case 'tg-group-invite':
-      return processGroupInviteRun(data.runId);
     case 'tg-invite-recover':
       await requeueStaleInviteRuns();
       return requeueStaleBroadcasts();
@@ -177,15 +176,32 @@ wallWorker.on('failed', (job, err) => log.warn({ post: job?.data.postId, err: er
 /** Many accounts at once. A flood wait on one account does not hold the others. */
 const inviteWorker = new Worker<InviteJob>(
   INVITE_QUEUE_NAME,
-  (job) => (job.data.broadcastId ? processMutualBroadcast(job.data.broadcastId) : processGroupInviteRun(job.data.runId!)),
+  (job) => processMutualBroadcast(job.data.broadcastId),
   { connection: bullConnection(), concurrency: 20 },
 );
-inviteWorker.on('failed', (job, err) => log.error({ run: job?.data.runId, err }, 'group invite failed'));
+inviteWorker.on('failed', (job, err) => log.error({ broadcast: job?.data.broadcastId, err }, 'mutual broadcast failed'));
+
+/**
+ * Group invites: one account at a time, app-wide. A turn can last an hour, which is the point — the
+ * queue holds one job and the driver inside it takes the accounts in turn (see groupInvite.ts).
+ */
+const inviteDriveWorker = new Worker(INVITE_DRIVE_QUEUE_NAME, () => driveGroupInvites(log), {
+  connection: bullConnection(),
+  concurrency: 1,
+});
+inviteDriveWorker.on('failed', (_job, err) => log.error({ err }, 'group invite driver failed'));
 
 log.info('worker started');
 
 async function shutdown() {
-  await Promise.allSettled([worker.close(), botWorker.close(), wallWorker.close(), inviteWorker.close(), aiWorker.close()]);
+  await Promise.allSettled([
+    worker.close(),
+    botWorker.close(),
+    wallWorker.close(),
+    inviteWorker.close(),
+    inviteDriveWorker.close(),
+    aiWorker.close(),
+  ]);
   await Promise.allSettled([queue.close(), closeQueue()]);
   await Promise.allSettled([closeRedis(), closeDb()]);
   process.exit(0);

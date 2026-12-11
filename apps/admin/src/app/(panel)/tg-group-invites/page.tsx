@@ -15,6 +15,7 @@ interface OrderRow {
   delay_ms: number;
   batch_size: number;
   auto_on_login?: boolean;
+  leave_after?: boolean;
   created_at: string;
   updated_at: string;
   runs_total: number;
@@ -76,6 +77,7 @@ export default function TgGroupInvitesPage() {
   const [groupTarget, setGroupTarget] = useState('');
   const [delayMs, setDelayMs] = useState('4000');
   const [batchSize, setBatchSize] = useState('5');
+  const [leaveAfter, setLeaveAfter] = useState(true);
   const [enqueueExisting, setEnqueueExisting] = useState(true);
   const [openId, setOpenId] = useState<string | null>(null);
   const [page, setPage] = useState(1);
@@ -124,6 +126,7 @@ export default function TgGroupInvitesPage() {
         groupTarget: groupTarget.trim(),
         delayMs: Number(delayMs) || 4000,
         batchSize: Number(batchSize) || 5,
+        leaveAfter,
         enqueueExisting,
       });
       setTitle('');
@@ -213,9 +216,12 @@ export default function TgGroupInvitesPage() {
                   <input className="field" dir="ltr" value={batchSize} onChange={(e) => setBatchSize(e.target.value)} />
                 </Field>
               </div>
+              <Toggle checked={leaveAfter} onChange={setLeaveAfter} label="بعد از پایان نوبت، اکانت از گروه خارج شود" />
               <Toggle checked={enqueueExisting} onChange={setEnqueueExisting} label="همین حالا نشست‌های موجود را در صف بگذار" />
               <p className="text-xs leading-6 text-muted">
-                هر اکانت یکی‌یکی عضو گروه می‌شود و فقط مخاطبین تازه‌بازدید را اضافه می‌کند. اگر تلگرام محدودیت بدهد، همان لحظه نوبت به اکانت بعدی می‌رسد. نشست‌های آماده: {fmtNum(data?.sessions ?? 0)}
+                هر بار فقط <b>یک اکانت</b> کار می‌کند: عضو گروه می‌شود، مخاطبین دوطرفهٔ تازه‌بازدیدش را طبق همین دو عدد اضافه می‌کند، و وقتی تمام شد یا
+                محدود شد یا سه دقیقه کاری پیش نرفت، نوبت به اکانت بعدی می‌رسد. کار روی سرور انجام می‌شود؛ بستن مرورگر هیچ اثری ندارد. نشست‌های آماده:{' '}
+                {fmtNum(data?.sessions ?? 0)}
               </p>
               <Button variant="primary" className="w-full" loading={busy === 'create'} disabled={title.trim().length < 2 || groupTarget.trim().length < 3} onClick={create}>
                 <Plus className="size-4" /> ایجاد سفارش

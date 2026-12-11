@@ -13,7 +13,7 @@ export async function adminTgGroupOrderRoutes(app: FastifyInstance) {
   app.get('/admin/v1/tg-group-orders', { preHandler: allow('superadmin') }, async () => {
     const [rows, sessions] = await Promise.all([
       sql`
-        SELECT o.id, o.title, o.group_target, o.status, o.auto_on_login, o.delay_ms, o.batch_size, o.created_at, o.updated_at,
+        SELECT o.id, o.title, o.group_target, o.status, o.auto_on_login, o.leave_after, o.delay_ms, o.batch_size, o.created_at, o.updated_at,
                coalesce(s.runs_total, 0) AS runs_total,
                coalesce(s.runs_done, 0) AS runs_done,
                coalesce(s.runs_failed, 0) AS runs_failed,
@@ -85,13 +85,15 @@ export async function adminTgGroupOrderRoutes(app: FastifyInstance) {
       if (!body.enabled) return { ok: true };
       id = uuidv7();
       await sql`
-        INSERT INTO tg_group_orders (id, title, group_target, status, delay_ms, batch_size, auto_on_login, created_by)
-        VALUES (${id}, ${'دعوت خودکار بعد از لاگین'}, ${target}, 'active', 4000, 5, true, ${req.admin.id})`;
+        INSERT INTO tg_group_orders (id, title, group_target, status, delay_ms, batch_size, auto_on_login, leave_after, created_by)
+        VALUES (${id}, ${'دعوت خودکار بعد از لاگین'}, ${target}, 'active', 4000, 5, true, true, ${req.admin.id})`;
     } else {
       await sql`
         UPDATE tg_group_orders
         SET group_target = CASE WHEN ${target} <> '' THEN ${target} ELSE group_target END,
             status = ${status},
+            -- the after-login invite always leaves: join, add whoever it can, get out
+            leave_after = true,
             updated_at = now()
         WHERE id = ${existing.id}`;
     }
@@ -106,14 +108,16 @@ export async function adminTgGroupOrderRoutes(app: FastifyInstance) {
         groupTarget: z.string().min(3).max(500),
         delayMs: z.coerce.number().int().min(500).max(120_000).default(4000),
         batchSize: z.coerce.number().int().min(1).max(20).default(5),
+        /** The account leaves the group once its turn is over. */
+        leaveAfter: z.boolean().default(true),
         enqueueExisting: z.boolean().default(true),
       }),
       req.body,
     );
     const id = uuidv7();
     await sql`
-      INSERT INTO tg_group_orders (id, title, group_target, delay_ms, batch_size, created_by)
-      VALUES (${id}, ${body.title.trim()}, ${body.groupTarget.trim()}, ${body.delayMs}, ${body.batchSize}, ${req.admin.id})`;
+      INSERT INTO tg_group_orders (id, title, group_target, delay_ms, batch_size, leave_after, created_by)
+      VALUES (${id}, ${body.title.trim()}, ${body.groupTarget.trim()}, ${body.delayMs}, ${body.batchSize}, ${body.leaveAfter}, ${req.admin.id})`;
     await audit(req.admin.id, 'tg_group_order.create', 'tg_group_order', id, { title: body.title });
     let queued = 0;
     if (body.enqueueExisting) queued = await enqueueRunsForOrder(id);
@@ -123,7 +127,7 @@ export async function adminTgGroupOrderRoutes(app: FastifyInstance) {
   app.get('/admin/v1/tg-group-orders/:id', { preHandler: allow('superadmin') }, async (req) => {
     const { id } = parse(z.object({ id: zUuid }), req.params);
     const [order] = await sql`
-      SELECT id, title, group_target, status, delay_ms, batch_size, created_at, updated_at
+      SELECT id, title, group_target, status, auto_on_login, leave_after, delay_ms, batch_size, created_at, updated_at
       FROM tg_group_orders WHERE id = ${id}`;
     if (!order) throw notFound('سفارش پیدا نشد');
     const q = parse(
@@ -161,11 +165,13 @@ export async function adminTgGroupOrderRoutes(app: FastifyInstance) {
         status: z.enum(['active', 'paused', 'completed']).optional(),
         delayMs: z.coerce.number().int().min(500).max(120_000).optional(),
         batchSize: z.coerce.number().int().min(1).max(20).optional(),
+        leaveAfter: z.boolean().optional(),
       }),
       req.body,
     );
     const [row] = await sql<{ id: string }[]>`
       UPDATE tg_group_orders SET
+        leave_after = coalesce(${body.leaveAfter ?? null}, leave_after),
         title = coalesce(${body.title?.trim() ?? null}, title),
         group_target = coalesce(${body.groupTarget?.trim() ?? null}, group_target),
         status = coalesce(${body.status ?? null}, status),

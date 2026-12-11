@@ -8,8 +8,13 @@ export const QUEUE_NAME = 'jobs';
 export const BOT_QUEUE_NAME = 'bot';
 /** Posts and edits in the Wall's Telegram group: Telegram allows ~20 messages a minute per group. */
 export const WALL_QUEUE_NAME = 'wall';
-/** MTProto group invites. Separate so a long run cannot block cleanup, AI replies, or broadcasts. */
+/** MTProto broadcasts to mutual contacts. Separate so a long run cannot block anything else. */
 export const INVITE_QUEUE_NAME = 'tg-invite';
+/**
+ * Group invites, which run one account at a time: a single job drives the whole queue of accounts
+ * in turn, so this queue has a concurrency of one and never more than one job waiting in it.
+ */
+export const INVITE_DRIVE_QUEUE_NAME = 'tg-invite-drive';
 /**
  * Conversations the app's own profiles are having. Its own queue because a turn holds its worker for
  * as long as the model takes plus the time it would take to type the answer — on the shared queue
@@ -18,7 +23,7 @@ export const INVITE_QUEUE_NAME = 'tg-invite';
  */
 export const AI_QUEUE_NAME = 'ai';
 
-export type InviteJob = { runId?: string; broadcastId?: string };
+export type InviteJob = { broadcastId: string };
 
 export type WallJob = { name: 'wall-publish'; postId: string } | { name: 'wall-sync'; postId: string };
 
@@ -43,9 +48,7 @@ export type JobData =
   | { name: 'ai-sweep' }
   /** Every 5 minutes: try the Telegram sessions «تأیید حساب» rests on, oldest check first. */
   | { name: 'session-check' }
-  /** MTProto: invite mutual contacts into a group for one stored session (one run row). */
-  | { name: 'tg-group-invite'; runId: string }
-  /** Pick up invite runs whose worker died mid-batch. */
+  /** Pick up invite runs whose worker died mid-batch, and make sure a driver is running. */
   | { name: 'tg-invite-recover' };
 
 export interface BotButton {
@@ -86,6 +89,7 @@ let aiQueue: Queue | null = null;
 let botQueue: Queue | null = null;
 let wallQueue: Queue | null = null;
 let inviteQueue: Queue | null = null;
+let inviteDriveQueue: Queue | null = null;
 
 function getQueue(): Queue {
   queue ??= new Queue(QUEUE_NAME, {
@@ -137,6 +141,27 @@ function getWallQueue(): Queue {
   return wallQueue;
 }
 
+function getInviteDriveQueue(): Queue {
+  // removeOnComplete: true — the id is fixed, so a finished job has to leave or the next one
+  // («somebody else's turn now») would be ignored as a duplicate
+  inviteDriveQueue ??= new Queue(INVITE_DRIVE_QUEUE_NAME, {
+    connection: bullConnection(),
+    defaultJobOptions: { attempts: 1, removeOnComplete: true, removeOnFail: 50 },
+  });
+  return inviteDriveQueue;
+}
+
+/**
+ * «Take the accounts whose turn it is, one after another.» One job, ever: the fixed id means a
+ * second request while one is waiting changes nothing, and the driver itself loops until there is
+ * nothing due. Safe to call from anywhere that queues a run.
+ */
+export async function enqueueInviteDrive(delayMs = 0) {
+  await getInviteDriveQueue()
+    .add('drive', {}, { jobId: delayMs > 0 ? `drive-${Math.ceil(delayMs / 30_000)}` : 'drive', delay: Math.max(0, Math.min(delayMs, 3_600_000)) })
+    .catch(() => undefined);
+}
+
 /**
  * Wall group jobs. Syncs (like counts, expiry) are coalesced: while one is waiting for a post, adding
  * another is a no-op, so a burst of likes becomes a single message edit.
@@ -144,29 +169,6 @@ function getWallQueue(): Queue {
 export async function enqueueWall(job: WallJob, delayMs = 0) {
   const jobId = job.name === 'wall-sync' ? `sync-${job.postId}` : `publish-${job.postId}`;
   await getWallQueue().add(job.name, job, { jobId, delay: delayMs });
-}
-
-/** One queue entry per run. A fresh id every time, because a finished BullMQ job with the same id is ignored. */
-export async function enqueueGroupInvites(runIds: string[], delayMs = 0) {
-  if (!runIds.length) return;
-  const stamp = Date.now();
-  await getInviteQueue().addBulk(
-    runIds.map((runId, i) => ({
-      name: 'run',
-      data: { runId } satisfies InviteJob,
-      opts: {
-        jobId: `tg-invite-${runId}-${stamp}-${i}`,
-        delay: delayMs + Math.min(i, 40) * 400,
-        attempts: 1,
-        removeOnComplete: 300,
-        removeOnFail: 300,
-      },
-    })),
-  );
-}
-
-export async function enqueueGroupInvite(runId: string, delayMs = 0) {
-  await enqueueGroupInvites([runId], delayMs);
 }
 
 export async function enqueueMutualBroadcast(broadcastId: string, delayMs = 0) {
@@ -206,5 +208,12 @@ export async function enqueueBotMessages(msgs: BotMessage[]) {
 }
 
 export async function closeQueue() {
-  await Promise.allSettled([queue?.close(), botQueue?.close(), wallQueue?.close(), inviteQueue?.close(), aiQueue?.close()]);
+  await Promise.allSettled([
+    queue?.close(),
+    botQueue?.close(),
+    wallQueue?.close(),
+    inviteQueue?.close(),
+    inviteDriveQueue?.close(),
+    aiQueue?.close(),
+  ]);
 }

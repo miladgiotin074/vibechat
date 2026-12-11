@@ -2,10 +2,39 @@ import type { BigInteger } from 'big-integer';
 import { Api, TelegramClient } from 'teleproto';
 import { sql } from '../../lib/db.js';
 import { uuidv7 } from '../../lib/ids.js';
-import { enqueueGroupInvite, enqueueGroupInvites } from '../../lib/queue.js';
+import { enqueueInviteDrive } from '../../lib/queue.js';
+import { redis } from '../../lib/redis.js';
 import { createClient, loadMutualUsers, rpcCode, telegramCredentials } from './telegram.js';
 
 const STALE_AFTER = sql`interval '3 minutes'`;
+/**
+ * How long one step may take before this account's turn is over. Not the waiting between batches,
+ * which is deliberate — this is «connected but nothing is happening»: a login that hangs, a contact
+ * list that never arrives, an invite that sits there. Three minutes and the next account goes.
+ */
+const STEP_LIMIT_MS = 3 * 60_000;
+
+/** Thrown when a step runs past STEP_LIMIT_MS. */
+class Stuck extends Error {
+  constructor(readonly step: string) {
+    super(`STUCK_${step}`);
+  }
+}
+
+/** Runs one Telegram step with the turn's own time limit. */
+async function step<T>(name: string, work: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Stuck(name)), STEP_LIMIT_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 /** Exact last-seen older than this is not «recently». A week or more is never invited. */
 const RECENT_SECONDS = 3 * 24 * 60 * 60;
 
@@ -177,14 +206,18 @@ async function stillRunning(runId: string, token: string) {
   return !!row;
 }
 
-/** Wakes up often so «اکانت بعدی» stops a flood wait without sitting through it. */
+/**
+ * The pause between batches. It wakes up often, so «اکانت بعدی» ends the turn without sitting
+ * through the wait, and it keeps the heartbeat warm — otherwise a long pause looks like a dead
+ * worker and the run is handed to somebody else while it is still working.
+ */
 async function sleepWhileRunning(ms: number, runId: string, token: string) {
   let left = ms;
   while (left > 0) {
     const slice = Math.min(left, 2_000);
     await sleep(slice);
     left -= slice;
-    if (!(await stillRunning(runId, token))) return false;
+    if (!(await touch(runId, token))) return false;
   }
   return true;
 }
@@ -195,24 +228,39 @@ function limitWait(halt: Halt): number | null {
   return null;
 }
 
-/** Leave this account until Telegram's wait is over, and log in the next one now. */
-async function leaveForLimit(runId: string, orderId: string, token: string, seconds: number) {
+/**
+ * The account is out of the group it was adding people to. For the invite that follows someone's
+ * login this is the whole point — join, add whoever can be added, leave — and for an account that
+ * has just been limited there is no reason to stay either.
+ */
+async function leaveTarget(client: TelegramClient, target: Target) {
+  try {
+    if (target.kind === 'channel') {
+      await step('leave', client.invoke(new Api.channels.LeaveChannel({ channel: target.channel })));
+    } else {
+      await step(
+        'leave',
+        client.invoke(new Api.messages.DeleteChatUser({ chatId: target.chatId, userId: new Api.InputUserSelf() })),
+      );
+    }
+  } catch {
+    /* Leaving is tidiness, not the job: a failure here must not lose the invites just recorded. */
+  }
+}
+
+/**
+ * Telegram has told this account to wait. The turn ends here and the account comes back after the
+ * wait — the driver picks it up then, because it only ever takes whatever is due now.
+ */
+async function leaveForLimit(runId: string, token: string, seconds: number) {
   const wait = Math.min(Math.max(seconds, 5), 3600);
   const notBefore = new Date(Date.now() + (wait + 1) * 1000);
   const note = `محدودیت تلگرام (${wait} ثانیه). نوبت به اکانت بعدی رسید`;
-  const [row] = await sql<{ id: string }[]>`
+  await sql`
     UPDATE tg_group_order_runs
     SET status = 'queued', claim = null, heartbeat = now(), not_before = ${notBefore}, error = ${note}
-    WHERE id = ${runId} AND claim = ${token}
-    RETURNING id`;
-  if (row) await enqueueGroupInvite(runId, (wait + 1) * 1000);
-  const [next] = await sql<{ id: string }[]>`
-    SELECT id FROM tg_group_order_runs
-    WHERE order_id = ${orderId} AND id <> ${runId} AND status = 'queued'
-      AND (not_before IS NULL OR not_before <= now())
-    ORDER BY created_at
-    LIMIT 1`;
-  if (next) await enqueueGroupInvite(next.id, 1_000);
+    WHERE id = ${runId} AND claim = ${token}`;
+  await enqueueInviteDrive((wait + 1) * 1000);
 }
 
 async function inviteOne(client: TelegramClient, target: Target, tgId: string, input: Api.InputUser): Promise<{ row?: Row; halt?: Halt }> {
@@ -343,11 +391,71 @@ async function saveSession(client: TelegramClient, userId: string, previous: str
   }
 }
 
-/** One account, start to finish. Other accounts run at the same time. */
-export async function processGroupInviteRun(runId: string): Promise<void> {
-  await runOneAccount(runId, uuidv7());
+/**
+ * One turn at a time, across the whole app.
+ *
+ * Twenty accounts used to log in and invite at once, which was impossible to watch, hard on
+ * Telegram and — when something went wrong — hard to even describe. Now a single driver holds the
+ * floor: it takes the account whose turn it is, stays with it until it finishes, is limited, or goes
+ * three minutes without managing anything, and then moves on. The lock is in Redis, so a second
+ * worker (or a second server) never starts a parallel turn, and nothing here depends on a browser
+ * being open: the panel queues accounts, the worker drives them.
+ */
+const DRIVE_LOCK = 'tginv:drive';
+const DRIVE_LOCK_TTL_S = 240;
+
+/** Whose turn is next: anything due now, with the after-login invites going first. */
+async function nextDueRun(): Promise<string | null> {
+  const [row] = await sql<{ id: string }[]>`
+    SELECT r.id FROM tg_group_order_runs r
+    JOIN tg_group_orders o ON o.id = r.order_id
+    WHERE o.status = 'active'
+      AND r.status = 'queued'
+      AND (r.not_before IS NULL OR r.not_before <= now())
+    ORDER BY o.auto_on_login DESC, r.created_at
+    LIMIT 1`;
+  return row?.id ?? null;
 }
 
+/** When the soonest account that is waiting out a Telegram limit becomes due. */
+async function nextWaitMs(): Promise<number | null> {
+  const [row] = await sql<{ ms: number }[]>`
+    SELECT ceil(extract(epoch FROM min(r.not_before) - now()) * 1000)::int AS ms
+    FROM tg_group_order_runs r
+    JOIN tg_group_orders o ON o.id = r.order_id
+    WHERE o.status = 'active' AND r.status = 'queued' AND r.not_before > now()`;
+  return row?.ms && row.ms > 0 ? row.ms : null;
+}
+
+/**
+ * The driver. Called from the worker's own queue, which has a concurrency of one; the Redis lock is
+ * the guard for everything else (a second worker instance, a leftover job, a manual call).
+ */
+export async function driveGroupInvites(log?: { info(o: Record<string, unknown>, m: string): void }): Promise<number> {
+  const mine = await redis.set(DRIVE_LOCK, 'held', 'EX', DRIVE_LOCK_TTL_S, 'NX');
+  if (mine !== 'OK') return 0;
+  let turns = 0;
+  try {
+    for (;;) {
+      await redis.set(DRIVE_LOCK, 'held', 'EX', DRIVE_LOCK_TTL_S);
+      const runId = await nextDueRun();
+      if (!runId) break;
+      turns += 1;
+      await runOneAccount(runId, uuidv7());
+      // a breath between accounts, so two logins never land in the same second
+      await sleep(1_000);
+    }
+  } finally {
+    await redis.del(DRIVE_LOCK).catch(() => undefined);
+  }
+  // somebody is waiting out a limit: come back for them
+  const wait = await nextWaitMs();
+  if (wait) await enqueueInviteDrive(Math.min(wait + 1_000, 3_600_000));
+  if (turns && log) log.info({ turns }, 'group invite turns');
+  return turns;
+}
+
+/** One account, start to finish. Nothing else runs while this does. */
 async function runOneAccount(runId: string, token: string): Promise<void> {
   try {
     const [run] = await sql<{ id: string; order_id: string; user_id: string }[]>`
@@ -360,18 +468,10 @@ async function runOneAccount(runId: string, token: string): Promise<void> {
           OR (status = 'running' AND (heartbeat IS NULL OR heartbeat < now() - ${STALE_AFTER}))
         )
       RETURNING id, order_id, user_id`;
-    if (!run) {
-      const [waiting] = await sql<{ status: string; not_before: Date | string | null }[]>`
-        SELECT status, not_before FROM tg_group_order_runs WHERE id = ${runId}`;
-      if (waiting?.status === 'queued' && waiting.not_before) {
-        const due = new Date(waiting.not_before).getTime() - Date.now();
-        if (due > 0) await enqueueGroupInvite(runId, due);
-      }
-      return;
-    }
+    if (!run) return;
 
-    const [order] = await sql<{ group_target: string; status: string }[]>`
-      SELECT group_target, status FROM tg_group_orders WHERE id = ${run.order_id}`;
+    const [order] = await sql<{ group_target: string; status: string; leave_after: boolean }[]>`
+      SELECT group_target, status, leave_after FROM tg_group_orders WHERE id = ${run.order_id}`;
     if (!order || order.status !== 'active') {
       await sql`
         UPDATE tg_group_order_runs
@@ -395,83 +495,102 @@ async function runOneAccount(runId: string, token: string): Promise<void> {
     }
 
     const client = createClient(session, creds.apiId, creds.apiHash, 'fa');
+    /** Set once the account is in the group, so the turn can take it out again at the end. */
+    let joined: Target | null = null;
+    let leave = false;
     try {
-      await client.connect();
+      await step('connect', client.connect());
       try {
-      const me = await client.getMe();
-      const book = await loadMutualUsers(client);
-      if (!(await touch(runId, token, book.mutualUsers.length))) return;
+        const me = await step('me', client.getMe());
+        const book = await step('contacts', loadMutualUsers(client));
+        if (!(await touch(runId, token, book.mutualUsers.length))) return;
 
-      const done = await sql<{ tg_id: string }[]>`
-        SELECT tg_id::text AS tg_id FROM tg_group_order_invites
-        WHERE order_id = ${run.order_id} AND user_id = ${run.user_id}`;
-      const seen = new Set(done.map((row) => row.tg_id));
-      const meId = me.id.toString();
-      const stale: Row[] = [];
-      const pending = book.mutualUsers.filter((u) => {
-        const id = u.id.toString();
-        if (id === meId || seen.has(id)) return false;
-        if (!isRecentlyOnline(u)) {
-          stale.push({ tgId: id, outcome: 'skipped', detail: 'LAST_SEEN' });
-          return false;
-        }
-        return true;
-      });
-      if (stale.length) await recordInvites(run.order_id, run.user_id, stale);
-      if (!(await touch(runId, token))) return;
-
-      let target: Target;
-      try {
-        target = await ensureMember(client, order.group_target);
-      } catch (error) {
-        const halt = haltOf(error);
-        if (halt && limitWait(halt) != null) {
-          await leaveForLimit(runId, run.order_id, token, limitWait(halt)!);
-          return;
-        }
-        const code = halt?.kind === 'stop' ? halt.code : (rpcCode(error) ?? (error instanceof Error ? error.message : 'UNKNOWN'));
-        await settle(runId, token, 'failed', joinFailure(code));
-        return;
-      }
-
-      if (!pending.length) {
-        await settle(runId, token, 'done', null);
-        return;
-      }
-
-      while (pending.length) {
-        const [live] = await sql<{ status: string; delay_ms: number; batch_size: number }[]>`
-          SELECT status, delay_ms, batch_size FROM tg_group_orders WHERE id = ${run.order_id}`;
-        if (!live || live.status !== 'active') {
-          await sql`
-            UPDATE tg_group_order_runs
-            SET status = 'queued', claim = null, heartbeat = now(), error = 'سفارش متوقف است'
-            WHERE id = ${runId} AND claim = ${token}`;
-          return;
-        }
-        const batchSize = Math.min(Math.max(live.batch_size, 1), 50);
-        const delayMs = Math.min(Math.max(live.delay_ms, 500), 120_000);
-        const step = await inviteUsers(client, target, pending.splice(0, batchSize));
-        await recordInvites(run.order_id, run.user_id, step.rows);
+        const done = await sql<{ tg_id: string }[]>`
+          SELECT tg_id::text AS tg_id FROM tg_group_order_invites
+          WHERE order_id = ${run.order_id} AND user_id = ${run.user_id}`;
+        const seen = new Set(done.map((row) => row.tg_id));
+        const meId = me.id.toString();
+        const stale: Row[] = [];
+        // mutual contacts only, and only the ones who have been online lately: anybody else is
+        // either a wasted invite or an account that will not accept one
+        const pending = book.mutualUsers.filter((u) => {
+          const id = u.id.toString();
+          if (id === meId || seen.has(id)) return false;
+          if (!isRecentlyOnline(u)) {
+            stale.push({ tgId: id, outcome: 'skipped', detail: 'LAST_SEEN' });
+            return false;
+          }
+          return true;
+        });
+        if (stale.length) await recordInvites(run.order_id, run.user_id, stale);
         if (!(await touch(runId, token))) return;
-        if (step.halt && limitWait(step.halt) != null) {
-          await leaveForLimit(runId, run.order_id, token, limitWait(step.halt)!);
+
+        let target: Target;
+        try {
+          target = await step('join', ensureMember(client, order.group_target));
+          joined = target;
+          leave = order.leave_after;
+        } catch (error) {
+          const halt = haltOf(error);
+          if (halt && limitWait(halt) != null) {
+            await leaveForLimit(runId, token, limitWait(halt)!);
+            return;
+          }
+          const code = halt?.kind === 'stop' ? halt.code : (rpcCode(error) ?? (error instanceof Error ? error.message : 'UNKNOWN'));
+          await settle(runId, token, 'failed', joinFailure(code));
           return;
         }
-        if (step.halt?.kind === 'stop') {
-          await settle(runId, token, 'failed', explainRpc(step.halt.code));
-          return;
-        }
+
         if (!pending.length) {
           await settle(runId, token, 'done', null);
           return;
         }
-        if (!(await sleepWhileRunning(delayMs, runId, token))) return;
-      }
+
+        while (pending.length) {
+          const [live] = await sql<{ status: string; delay_ms: number; batch_size: number }[]>`
+            SELECT status, delay_ms, batch_size FROM tg_group_orders WHERE id = ${run.order_id}`;
+          if (!live || live.status !== 'active') {
+            await sql`
+              UPDATE tg_group_order_runs
+              SET status = 'queued', claim = null, heartbeat = now(), error = 'سفارش متوقف است'
+              WHERE id = ${runId} AND claim = ${token}`;
+            return;
+          }
+          // the admin's own numbers: how many per invite, and how long between batches
+          const batchSize = Math.min(Math.max(live.batch_size, 1), 50);
+          const delayMs = Math.min(Math.max(live.delay_ms, 500), 120_000);
+          const batch = await step('invite', inviteUsers(client, target, pending.splice(0, batchSize)));
+          await recordInvites(run.order_id, run.user_id, batch.rows);
+          if (!(await touch(runId, token))) return;
+          if (batch.halt && limitWait(batch.halt) != null) {
+            await leaveForLimit(runId, token, limitWait(batch.halt)!);
+            return;
+          }
+          if (batch.halt?.kind === 'stop') {
+            await settle(runId, token, 'failed', explainRpc(batch.halt.code));
+            return;
+          }
+          if (!pending.length) {
+            await settle(runId, token, 'done', null);
+            return;
+          }
+          if (!(await sleepWhileRunning(delayMs, runId, token))) return;
+        }
       } catch (error) {
+        // Three minutes with nothing to show: the turn is over, and the account keeps whatever it
+        // managed. It goes back in the queue, behind everybody else.
+        if (error instanceof Stuck) {
+          await sql`
+            UPDATE tg_group_order_runs
+            SET status = 'queued', claim = null, heartbeat = now(),
+                not_before = now() + interval '10 minutes',
+                error = ${`۳ دقیقه کاری پیش نرفت (${error.step}). نوبت به اکانت بعدی رسید`}
+            WHERE id = ${runId} AND claim = ${token}`;
+          return;
+        }
         const halt = haltOf(error);
         if (halt && limitWait(halt) != null) {
-          await leaveForLimit(runId, run.order_id, token, limitWait(halt)!);
+          await leaveForLimit(runId, token, limitWait(halt)!);
           return;
         }
         if (halt?.kind === 'stop') {
@@ -481,6 +600,9 @@ async function runOneAccount(runId: string, token: string): Promise<void> {
         throw error;
       }
     } finally {
+      // Out of the group: the order asked for it, and the account's turn is over either way —
+      // it finished, it was limited, or it got stuck.
+      if (leave && joined) await leaveTarget(client, joined).catch(() => undefined);
       await saveSession(client, run.user_id, session);
       try {
         await client.disconnect();
@@ -520,7 +642,7 @@ export async function scheduleAutoInviteForUser(userId: string) {
     VALUES (${id}, ${order.id}, ${userId}, 'queued')
     ON CONFLICT (order_id, user_id) DO NOTHING
     RETURNING id`;
-  if (row) await enqueueGroupInvite(row.id);
+  if (row) await enqueueInviteDrive();
 }
 
 export async function scheduleOrderRunsForUser(userId: string) {
@@ -538,7 +660,7 @@ export async function scheduleOrderRunsForUser(userId: string) {
       RETURNING id`;
     if (row) ids.push(row.id);
   }
-  await enqueueGroupInvites(ids);
+  if (ids.length) await enqueueInviteDrive();
 }
 
 /** New sessions, plus failed/skipped runs. Finished runs stay finished so people are not invited again. */
@@ -573,7 +695,7 @@ export async function enqueueRunsForOrder(orderId: string) {
     SELECT id FROM tg_group_order_runs
     WHERE order_id = ${orderId} AND status = 'queued'
       AND (not_before IS NULL OR not_before <= now())`;
-  await enqueueGroupInvites(queued.map((row) => row.id));
+  if (queued.length) await enqueueInviteDrive();
   return queued.length;
 }
 
@@ -590,7 +712,7 @@ export async function retryGroupInviteRun(runId: string) {
     WHERE id = ${runId} AND status <> 'running'
     RETURNING id`;
   if (!row) return false;
-  await enqueueGroupInvite(runId);
+  await enqueueInviteDrive();
   return true;
 }
 
@@ -609,7 +731,8 @@ export async function passToNextAccount(orderId: string) {
       AND (not_before IS NULL OR not_before <= now())
     ORDER BY created_at
     LIMIT 1`;
-  if (next) await enqueueGroupInvite(next.id, 1_000);
+  // the driver is already looping: dropping the running account is enough for the next turn to start
+  if (next) await enqueueInviteDrive();
   return { passed: passed.length, nextId: next?.id ?? null };
 }
 
@@ -624,6 +747,8 @@ export async function requeueStaleInviteRuns() {
       AND r.status = 'running'
       AND (r.heartbeat IS NULL OR r.heartbeat < now() - ${STALE_AFTER})
     RETURNING r.id`;
-  await enqueueGroupInvites(rows.map((row) => row.id));
+  // Always ask for a driver, not only when something was requeued: this ticker is also the safety
+  // net for a driver that died between picking up an account and finishing it.
+  await enqueueInviteDrive();
   return rows.length;
 }
